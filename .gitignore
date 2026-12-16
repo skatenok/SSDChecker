@@ -1,0 +1,11 @@
+.github_token
+bin/
+obj/
+dist/
+release/
+__history/
+diag/
+*.dcu
+*.log
+*.tmp
+.vs/

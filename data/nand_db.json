@@ -1,0 +1,722 @@
+{
+ "version": "1.0",
+ "source": "NAND decode tables ported from ssd-flash-id (MIT, https://github.com/pseudolabel/ssd-flash-id), based on VLO research",
+ "manufacturers": {
+  "1": "Spansion",
+  "4": "Fujitsu",
+  "7": "Renesas",
+  "32": "STMicro",
+  "44": "Micron",
+  "69": "SanDisk",
+  "74": "SMIC",
+  "81": "Qimonda",
+  "137": "Intel",
+  "146": "ESMT(PowerChip)",
+  "152": "Toshiba/Kioxia",
+  "155": "YMTC",
+  "173": "SK Hynix",
+  "181": "Spectek",
+  "194": "Macronix",
+  "200": "ESMT(MIRA-PSC)",
+  "236": "Samsung",
+  "239": "Winbond"
+ },
+ "pattern_groups": [
+  {
+   "name": "micron_intel_spectek",
+   "manufacturer_ids": [
+    44,
+    137,
+    181
+   ],
+   "patterns": [
+    {
+     "desc": "176L(B47R)",
+     "offset": 1,
+     "bytes": "c30832ea30"
+    },
+    {
+     "desc": "176L(B47R)",
+     "offset": 1,
+     "bytes": "d38932ea30"
+    },
+    {
+     "desc": "176L(B47R)",
+     "offset": 1,
+     "bytes": "e38a32ea30"
+    },
+    {
+     "desc": "176L(B47T)",
+     "offset": 1,
+     "bytes": "c30832ea34"
+    },
+    {
+     "desc": "176L(B47T)",
+     "offset": 1,
+     "bytes": "d38932ea34"
+    },
+    {
+     "desc": "176L(B47T)",
+     "offset": 1,
+     "bytes": "e38a32ea34"
+    },
+    {
+     "desc": "176L(N48R)",
+     "offset": 1,
+     "bytes": "d30c32ea30"
+    },
+    {
+     "desc": "176L(N48R)",
+     "offset": 1,
+     "bytes": "e38d32ea30"
+    },
+    {
+     "desc": "176L(N48R)",
+     "offset": 1,
+     "bytes": "f38e32ea30"
+    },
+    {
+     "desc": "232L(B57T)",
+     "offset": 1,
+     "bytes": "c30832e630"
+    },
+    {
+     "desc": "232L(B57T)",
+     "offset": 1,
+     "bytes": "d38932e630"
+    },
+    {
+     "desc": "232L(B57T)",
+     "offset": 1,
+     "bytes": "e38a32e630"
+    },
+    {
+     "desc": "232L(B58R)",
+     "offset": 1,
+     "bytes": "d30832e830"
+    },
+    {
+     "desc": "232L(B58R)",
+     "offset": 1,
+     "bytes": "e38932e830"
+    },
+    {
+     "desc": "232L(B58R)",
+     "offset": 1,
+     "bytes": "f38a32e830"
+    },
+    {
+     "desc": "232L(B58R)",
+     "offset": 1,
+     "bytes": "d30832e831"
+    },
+    {
+     "desc": "232L(B58R)",
+     "offset": 1,
+     "bytes": "e38932e831"
+    },
+    {
+     "desc": "232L(B58R)",
+     "offset": 1,
+     "bytes": "f38a32e831"
+    },
+    {
+     "desc": "232L(N58R)",
+     "offset": 1,
+     "bytes": "d30c42ee30"
+    },
+    {
+     "desc": "232L(N58R)",
+     "offset": 1,
+     "bytes": "e38d42ee30"
+    },
+    {
+     "desc": "232L(N58R)",
+     "offset": 1,
+     "bytes": "f38e42ee30"
+    },
+    {
+     "desc": "232L(N58R)",
+     "offset": 1,
+     "bytes": "d30c42ee31"
+    },
+    {
+     "desc": "232L(N58R)",
+     "offset": 1,
+     "bytes": "e38d42ee31"
+    },
+    {
+     "desc": "232L(N58R)",
+     "offset": 1,
+     "bytes": "f38e42ee31"
+    },
+    {
+     "desc": "276L(B68S)",
+     "offset": 1,
+     "bytes": "d30832e834"
+    },
+    {
+     "desc": "276L(B68S)",
+     "offset": 1,
+     "bytes": "e38932e834"
+    },
+    {
+     "desc": "276L(B68S)",
+     "offset": 1,
+     "bytes": "f38a32e834"
+    },
+    {
+     "desc": "276L(B68S)",
+     "offset": 1,
+     "bytes": "d30832e835"
+    },
+    {
+     "desc": "276L(B68S)",
+     "offset": 1,
+     "bytes": "e38932e835"
+    },
+    {
+     "desc": "276L(B68S)",
+     "offset": 1,
+     "bytes": "f38a32e835"
+    },
+    {
+     "desc": "50nm(L52A)",
+     "offset": 1,
+     "bytes": "d5943e74"
+    },
+    {
+     "desc": "50nm(L52A)",
+     "offset": 1,
+     "bytes": "d7d53e78"
+    },
+    {
+     "desc": "34nm(M62A)",
+     "offset": 1,
+     "bytes": "48002689"
+    },
+    {
+     "desc": "34nm(M62A)",
+     "offset": 1,
+     "bytes": "6801a689"
+    },
+    {
+     "desc": "34nm(L63B)",
+     "offset": 1,
+     "bytes": "68044689"
+    },
+    {
+     "desc": "34nm(L63B)",
+     "offset": 1,
+     "bytes": "8805c689"
+    },
+    {
+     "desc": "34nm(L63B)",
+     "offset": 1,
+     "bytes": "680446a9"
+    },
+    {
+     "desc": "25nm(M73A)",
+     "offset": 1,
+     "bytes": "680027a9"
+    },
+    {
+     "desc": "25nm(M73A)",
+     "offset": 1,
+     "bytes": "8801a7a9"
+    },
+    {
+     "desc": "25nm(M73A)",
+     "offset": 1,
+     "bytes": "682027a9"
+    },
+    {
+     "desc": "25nm(L73A)",
+     "offset": 1,
+     "bytes": "68044aa9"
+    },
+    {
+     "desc": "25nm(L73A)",
+     "offset": 1,
+     "bytes": "8805caa9"
+    },
+    {
+     "desc": "25nm(L74A)",
+     "offset": 1,
+     "bytes": "88044ba900"
+    },
+    {
+     "desc": "25nm(L74A)",
+     "offset": 1,
+     "bytes": "a805cba900"
+    },
+    {
+     "desc": "25nm(L74A)",
+     "offset": 1,
+     "bytes": "88244ba900"
+    },
+    {
+     "desc": "20nm(L84A)",
+     "offset": 1,
+     "bytes": "88244ba984"
+    },
+    {
+     "desc": "20nm(L84A)",
+     "offset": 1,
+     "bytes": "64444ba9"
+    },
+    {
+     "desc": "20nm(L84A)",
+     "offset": 1,
+     "bytes": "84c54ba9"
+    },
+    {
+     "desc": "20nm(L84C)",
+     "offset": 1,
+     "bytes": "64643ca1"
+    },
+    {
+     "desc": "20nm(L84C)",
+     "offset": 1,
+     "bytes": "64643ca5"
+    },
+    {
+     "desc": "20nm(L84C)",
+     "offset": 1,
+     "bytes": "84e53ca5"
+    },
+    {
+     "desc": "20nm(L85A)",
+     "offset": 1,
+     "bytes": "84643ca5"
+    },
+    {
+     "desc": "20nm(L85A)",
+     "offset": 1,
+     "bytes": "a4e53ca5"
+    },
+    {
+     "desc": "20nm(L85C)",
+     "offset": 1,
+     "bytes": "84643ca9"
+    },
+    {
+     "desc": "20nm(L85C)",
+     "offset": 1,
+     "bytes": "a4e53ca9"
+    },
+    {
+     "desc": "16nm(L95B)",
+     "offset": 1,
+     "bytes": "846454a9"
+    },
+    {
+     "desc": "16nm(L95B)",
+     "offset": 1,
+     "bytes": "a4e554a9"
+    },
+    {
+     "desc": "34nm(B63A)",
+     "offset": 1,
+     "bytes": "6808568a"
+    },
+    {
+     "desc": "25nm(B74A)",
+     "offset": 1,
+     "bytes": "88085fa9"
+    },
+    {
+     "desc": "25nm(B74A)",
+     "offset": 1,
+     "bytes": "88085f89"
+    },
+    {
+     "desc": "25nm(B74A)",
+     "offset": 1,
+     "bytes": "88285fa9"
+    },
+    {
+     "desc": "25nm(B74A)",
+     "offset": 1,
+     "bytes": "a809df89"
+    },
+    {
+     "desc": "25nm(B74A)",
+     "offset": 1,
+     "bytes": "a809dfa9"
+    },
+    {
+     "desc": "20nm(B85T)",
+     "offset": 1,
+     "bytes": "847863a9"
+    },
+    {
+     "desc": "20nm(B85T)",
+     "offset": 1,
+     "bytes": "84787ba9"
+    },
+    {
+     "desc": "20nm(B85T)",
+     "offset": 1,
+     "bytes": "a4f963a9"
+    },
+    {
+     "desc": "20nm(B85T)",
+     "offset": 1,
+     "bytes": "a4f97ba9"
+    },
+    {
+     "desc": "16nm(B95A)",
+     "offset": 1,
+     "bytes": "844863a9"
+    },
+    {
+     "desc": "32L(L04A)",
+     "offset": 1,
+     "bytes": "644432a5"
+    },
+    {
+     "desc": "32L(L05B)",
+     "offset": 1,
+     "bytes": "844434aa"
+    },
+    {
+     "desc": "32L(B05A)",
+     "offset": 1,
+     "bytes": "845832a1"
+    },
+    {
+     "desc": "32L(L05A)",
+     "offset": 1,
+     "bytes": "a46434aa"
+    },
+    {
+     "desc": "32L(L06A)",
+     "offset": 1,
+     "bytes": "a4e4348a"
+    },
+    {
+     "desc": "32L(L06B)",
+     "offset": 1,
+     "bytes": "a46432aa"
+    },
+    {
+     "desc": "32L(L06B)",
+     "offset": 1,
+     "bytes": "c4e532aa"
+    },
+    {
+     "desc": "32L(B0KB)",
+     "offset": 1,
+     "bytes": "b47832aa"
+    },
+    {
+     "desc": "32L(B0KB)",
+     "offset": 1,
+     "bytes": "ccf932aa"
+    },
+    {
+     "desc": "64L(B16A)",
+     "offset": 1,
+     "bytes": "a40832a1"
+    },
+    {
+     "desc": "64L(B16A)",
+     "offset": 1,
+     "bytes": "a48832a1"
+    },
+    {
+     "desc": "64L(B16A)",
+     "offset": 1,
+     "bytes": "c48932a1"
+    },
+    {
+     "desc": "64L(B17A)",
+     "offset": 1,
+     "bytes": "c40832a6"
+    },
+    {
+     "desc": "64L(B17A)",
+     "offset": 1,
+     "bytes": "d48932a6"
+    },
+    {
+     "desc": "64L(B17A)",
+     "offset": 1,
+     "bytes": "e48a32a6"
+    },
+    {
+     "desc": "64L(N18A)",
+     "offset": 1,
+     "bytes": "d40c32aa"
+    },
+    {
+     "desc": "96L(B27A)",
+     "offset": 1,
+     "bytes": "c41832a2"
+    },
+    {
+     "desc": "96L(B27A)",
+     "offset": 1,
+     "bytes": "d49932a2"
+    },
+    {
+     "desc": "96L(B27A)",
+     "offset": 1,
+     "bytes": "e49a32a2"
+    },
+    {
+     "desc": "96L(B27B)",
+     "offset": 1,
+     "bytes": "c30832e600"
+    },
+    {
+     "desc": "96L(B27B)",
+     "offset": 1,
+     "bytes": "d38932e6"
+    },
+    {
+     "desc": "96L(B27B)",
+     "offset": 1,
+     "bytes": "e38a32e6"
+    },
+    {
+     "desc": "96L(N28A)",
+     "offset": 1,
+     "bytes": "d31c32c6"
+    },
+    {
+     "desc": "96L(N28A)",
+     "offset": 1,
+     "bytes": "d39c32c6"
+    },
+    {
+     "desc": "96L(N28A)",
+     "offset": 1,
+     "bytes": "e39d32c6"
+    },
+    {
+     "desc": "96L(N28A)",
+     "offset": 1,
+     "bytes": "f39e32c6"
+    },
+    {
+     "desc": "96L(M26A)",
+     "offset": 1,
+     "bytes": "a36032c6"
+    },
+    {
+     "desc": "128L(B36R)",
+     "offset": 1,
+     "bytes": "a37832e5"
+    },
+    {
+     "desc": "128L(B37R)",
+     "offset": 1,
+     "bytes": "c37832ea"
+    },
+    {
+     "desc": "144L(N38A)",
+     "offset": 0,
+     "bytes": "89d3ac32c6"
+    },
+    {
+     "desc": "144L(N38A)",
+     "offset": 0,
+     "bytes": "89e3ad32c6"
+    },
+    {
+     "desc": "144L(N38B)",
+     "offset": 0,
+     "bytes": "89d3ac32c2"
+    },
+    {
+     "desc": "144L(N38B)",
+     "offset": 0,
+     "bytes": "89e3ad32c2"
+    },
+    {
+     "desc": "192L(Q5171A)",
+     "offset": 0,
+     "bytes": "89092832c2"
+    },
+    {
+     "desc": "192L(Q5171A)",
+     "offset": 0,
+     "bytes": "89092932c2"
+    },
+    {
+     "desc": "192L(Q5171A)",
+     "offset": 0,
+     "bytes": "89092a32c2"
+    },
+    {
+     "desc": "192L(Q5171A)",
+     "offset": 0,
+     "bytes": "89092b32c2"
+    },
+    {
+     "desc": "192L(N4PA)",
+     "offset": 0,
+     "bytes": "89050432c2"
+    },
+    {
+     "desc": "192L(N4PA)",
+     "offset": 0,
+     "bytes": "89050532c2"
+    },
+    {
+     "desc": "192L(N4PA)",
+     "offset": 0,
+     "bytes": "89050632c2"
+    },
+    {
+     "desc": "192L(N4PA)",
+     "offset": 0,
+     "bytes": "89050732c2"
+    }
+   ]
+  },
+  {
+   "name": "ymtc",
+   "manufacturer_ids": [
+    155
+   ],
+   "patterns": [
+    {
+     "desc": "(x1-9050)",
+     "offset": 1,
+     "bytes": "c3482510"
+    },
+    {
+     "desc": "(x2-6070)",
+     "offset": 1,
+     "bytes": "d5588d20"
+    },
+    {
+     "desc": "(x2-9060)",
+     "offset": 1,
+     "bytes": "c4284920"
+    },
+    {
+     "desc": "(x2-9060)",
+     "offset": 1,
+     "bytes": "c5294920"
+    },
+    {
+     "desc": "-128L(x3-9060)",
+     "offset": 1,
+     "bytes": "c4284930"
+    },
+    {
+     "desc": "-128L(x3-9060)",
+     "offset": 1,
+     "bytes": "c5294930"
+    },
+    {
+     "desc": "-232L(x3-9070)",
+     "offset": 1,
+     "bytes": "c5587130"
+    },
+    {
+     "desc": "-232L(x3-9070)",
+     "offset": 1,
+     "bytes": "c6597130"
+    },
+    {
+     "desc": "-232L(x3-6070)",
+     "offset": 1,
+     "bytes": "c55c5530"
+    }
+   ]
+  }
+ ],
+ "toshiba_sandisk_tech": {
+  "0": "A19nm",
+  "1": "15nm",
+  "2": "70nm",
+  "3": "56nm",
+  "4": "43nm",
+  "5": "32nm",
+  "6": "24nm",
+  "7": "19nm",
+  "32": "48L BiCS2",
+  "33": "64L BiCS3",
+  "34": "96L BiCS4",
+  "35": "112L BiCS5",
+  "36": "162L BiCS6",
+  "37": "218L BiCS8"
+ },
+ "hynix_tech": {
+  "37": "41nm",
+  "38": "32nm",
+  "39": "26nm",
+  "40": "26nm",
+  "41": "20nm",
+  "42": "20nm",
+  "54": "16nm",
+  "55": "16nm",
+  "58": "16nm",
+  "59": "16nm",
+  "60": "16nm",
+  "61": "16nm",
+  "64": "16nm",
+  "68": "16nm",
+  "72": "14nm",
+  "73": "3dv1",
+  "74": "14nm",
+  "75": "3dv2-36L",
+  "80": "3dv3-48L",
+  "85": "3dv4-72L",
+  "90": "3dv5-96L",
+  "91": "3dv5-96L",
+  "96": "3dv6-128L",
+  "97": "3dv6-128L",
+  "101": "3dv7-176L",
+  "102": "3dv7-176L",
+  "118": "3dv8-238L",
+  "86": "16nm",
+  "87": "16nm",
+  "88": "14nm",
+  "100": "16nm",
+  "103": "16nm",
+  "104": "16nm",
+  "105": "3dv1",
+  "106": "16nm",
+  "107": "3dv2-36L",
+  "108": "3dv3-48L",
+  "109": "3dv4-72L",
+  "110": "3dv5-96L",
+  "111": "3dv5-96L",
+  "112": "3dv6-128L",
+  "113": "3dv6-128L",
+  "114": "3dv7-176L",
+  "115": "3dv7-176L",
+  "122": "3dv8-238L",
+  "123": "14nm",
+  "124": "26nm",
+  "125": "20nm"
+ },
+ "samsung_tech_rtl": {
+  "64": "51nm",
+  "65": "42nm",
+  "66": "32nm",
+  "67": "27nm",
+  "68": "21nm",
+  "69": "19nm",
+  "70": "16nm",
+  "71": "3dv1-24L",
+  "72": "3dv2-32L",
+  "73": "3dv3-48L",
+  "74": "14nm",
+  "75": "3dv4-64L",
+  "76": "3dv5-92L",
+  "77": "3dv6-136L",
+  "78": "3dv7-176L",
+  "79": "3dv8-236L"
+ },
+ "samsung_tech_smi_extra": {
+  "134": "3dv6e-136L",
+  "135": "3dv7-176L"
+ }
+}
