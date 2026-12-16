@@ -65,10 +65,10 @@ styles\Windows11_Modern_Light.vsf
 ## Сборка релиза
 
 ```powershell
-.\tools\make_release.ps1 -Version 1.1.2
+.\tools\make_release.ps1 -Version 1.1.3
 ```
 
-Скрипт собирает проект (`build.ps1`), формирует portable-ZIP `dist\SSDChecker-1.1.2-win64.zip` и, если установлен Inno Setup 6 (`ISCC.exe`), установщик `dist\SSDChecker-Setup-1.1.2.exe` по сценарию `installer\SSDChecker.iss`. Готовые файлы из `dist\` загружаются в GitHub Releases (тег версии, например `v1.1.2`).
+Скрипт собирает проект (`build.ps1`), формирует portable-ZIP `dist\SSDChecker-1.1.3-win64.zip` и, если установлен Inno Setup 6 (`ISCC.exe`), установщик `dist\SSDChecker-Setup-1.1.3.exe` по сценарию `installer\SSDChecker.iss`. Готовые файлы из `dist\` загружаются в GitHub Releases (тег версии, например `v1.1.3`).
 
 ## Ограничения
 

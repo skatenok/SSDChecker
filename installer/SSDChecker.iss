@@ -1,13 +1,13 @@
 ﻿; Inno Setup script for SSD Checker (GitHub Releases installer)
 ; Build via tools\make_release.ps1 or:
-;   iscc /DMyAppVersion=1.1.2 /DMyAppVersion4=1.1.2.0 /DSourceDir=<staging> /DOutputDir=<dist> installer\SSDChecker.iss
+;   iscc /DMyAppVersion=1.1.3 /DMyAppVersion4=1.1.3.0 /DSourceDir=<staging> /DOutputDir=<dist> installer\SSDChecker.iss
 
 #ifndef MyAppVersion
-  #define MyAppVersion "1.1.2"
+  #define MyAppVersion "1.1.3"
 #endif
 
 #ifndef MyAppVersion4
-  #define MyAppVersion4 "1.1.2.0"
+  #define MyAppVersion4 "1.1.3.0"
 #endif
 
 #ifndef SourceDir

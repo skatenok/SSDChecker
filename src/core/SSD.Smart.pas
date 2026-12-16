@@ -342,28 +342,96 @@ begin
   end;
 end;
 
+function DecodeAtaPowerOnHours(const ARaw: UInt64; const AModel: string;
+  out AHours: UInt64; out ANote: string): Boolean;
+const
+  MAX_HOURS = 500000;
+var
+  M: string;
+  H32, H24, Source: UInt64;
+begin
+  AHours := ARaw;
+  ANote := '';
+  Result := True;
+  M := UpperCase(Trim(AModel));
+
+  // Intel 520/330 (SandForce) store hours in the low 32 bits
+  // (msec24hour32) and firmware 400i/300i adds a constant +894794 h offset.
+  if (Pos('INTEL SSDSC2CW', M) = 1) or (Pos('INTEL SSDSC2CT', M) = 1) then
+  begin
+    H32 := ARaw and $FFFFFFFF;
+    if H32 >= 894794 then
+      Dec(H32, 894794);
+    AHours := H32;
+    Exit;
+  end;
+
+  // Standard 6-byte little-endian hours.
+  if ARaw <= MAX_HOURS then
+    Exit;
+
+  // msec24hour32 (other SandForce) or vendor data in the high bytes:
+  // the actual hour count is in the low 32 bits.
+  H32 := ARaw and $FFFFFFFF;
+  if H32 <= MAX_HOURS then
+  begin
+    AHours := H32;
+    Exit;
+  end;
+
+  // raw24(raw8): low 24 bits are hours, upper bytes are vendor fields.
+  H24 := ARaw and $FFFFFF;
+  if (ARaw > $FFFFFF) and (H24 <= MAX_HOURS) then
+  begin
+    AHours := H24;
+    Exit;
+  end;
+
+  // Legacy 32-bit minute/half-minute/second counters. If upper bytes carry
+  // milliseconds or vendor data, inspect the low 32 bits of the counter.
+  if ARaw > $FFFFFFFF then
+    Source := H32
+  else
+    Source := ARaw;
+  if (Source > MAX_HOURS) and (Source <= MAX_HOURS * 60) then
+  begin
+    AHours := Source div 60;
+    ANote := 'мин.';
+    Exit;
+  end;
+  if (Source > MAX_HOURS) and (Source <= MAX_HOURS * 120) then
+  begin
+    AHours := Source div 120;
+    ANote := 'полумин.';
+    Exit;
+  end;
+  if (Source > MAX_HOURS) and (Source <= MAX_HOURS * 3600) then
+  begin
+    AHours := Source div 3600;
+    ANote := 'сек.';
+    Exit;
+  end;
+
+  // No plausible interpretation: keep the raw value, mark it as uncertain.
+  AHours := ARaw;
+  ANote := '?';
+  Result := False;
+end;
+
 procedure ApplyAtaSmartQuirks(var AInfo: TSmartInfo; const AModel: string);
 var
   I: Integer;
-  M: string;
-  Raw, Hours: UInt64;
+  Hours: UInt64;
+  Note: string;
 begin
-  M := UpperCase(Trim(AModel));
   for I := 0 to High(AInfo.Attributes) do
     if AInfo.Attributes[I].Id = 9 then
     begin
-      Raw := AInfo.Attributes[I].Raw;
-      // Intel 520/330 (SandForce) store Power-On Hours in msec24hour32
-      // format: low 32 bits = hours, high 16 bits = milliseconds of the
-      // current hour. Firmware 400i/300i also adds a constant offset of
-      // 894794 hours (well-known Intel firmware bug).
-      if (Pos('INTEL SSDSC2CW', M) = 1) or (Pos('INTEL SSDSC2CT', M) = 1) then
-      begin
-        Hours := Raw and $FFFFFFFF;
-        if Hours >= 894794 then
-          Dec(Hours, 894794);
-        AInfo.Attributes[I].RawDisplay := Format('%d ч', [Hours]);
-      end;
+      DecodeAtaPowerOnHours(AInfo.Attributes[I].Raw, AModel, Hours, Note);
+      if Note = '' then
+        AInfo.Attributes[I].RawDisplay := Format('%d ч', [Hours])
+      else
+        AInfo.Attributes[I].RawDisplay := Format('%d ч (%s)', [Hours, Note]);
     end;
 end;
 

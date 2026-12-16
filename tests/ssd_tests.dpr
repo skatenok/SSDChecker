@@ -210,6 +210,55 @@ begin
   Info := ParseAtaSmart(Buf, Thresh);
   ApplyAtaSmartQuirks(Info, 'INTEL SSDSC2CW180A');
   Check(Info.Attributes[0].RawDisplay = '27265 ч', 'Intel 520 fixed firmware hours: ' + Info.Attributes[0].RawDisplay);
+
+  // Generic msec24hour32 (other SandForce) without Intel offset.
+  ClearBuffers;
+  PutAttr(0, 9, 0, 0, (UInt64($27A2) shl 32) or 12345);
+  Info := ParseAtaSmart(Buf, Thresh);
+  ApplyAtaSmartQuirks(Info, 'OCZ-AGILITY3');
+  Check(Info.Attributes[0].RawDisplay = '12345 ч', 'generic msec24hour32 hours: ' + Info.Attributes[0].RawDisplay);
+
+  // Vendor data in high 32 bits, real hours in low 32 bits.
+  ClearBuffers;
+  PutAttr(0, 9, 0, 0, (UInt64($ABCD1234) shl 32) or 4321);
+  Info := ParseAtaSmart(Buf, Thresh);
+  ApplyAtaSmartQuirks(Info, 'Generic SATA SSD');
+  Check(Info.Attributes[0].RawDisplay = '4321 ч', 'vendor high bytes ignored: ' + Info.Attributes[0].RawDisplay);
+
+  // raw24(raw8): low 24 bits hours, top byte vendor data.
+  ClearBuffers;
+  PutAttr(0, 9, 0, 0, UInt64($12003039)); // low 24 bits = 12345
+  Info := ParseAtaSmart(Buf, Thresh);
+  ApplyAtaSmartQuirks(Info, 'Generic SSD');
+  Check(Info.Attributes[0].RawDisplay = '12345 ч', 'raw24 hours: ' + Info.Attributes[0].RawDisplay);
+
+  // Legacy minutes counter: 3,600,000 min = 60,000 h.
+  ClearBuffers;
+  PutAttr(0, 9, 0, 0, 3600000);
+  Info := ParseAtaSmart(Buf, Thresh);
+  ApplyAtaSmartQuirks(Info, 'Maxtor 6Y080L0');
+  Check(Info.Attributes[0].RawDisplay = '60000 ч (мин.)', 'minutes counter: ' + Info.Attributes[0].RawDisplay);
+
+  // Half-minute counter: 36,000,000 half-minutes = 300,000 h.
+  ClearBuffers;
+  PutAttr(0, 9, 0, 0, 36000000);
+  Info := ParseAtaSmart(Buf, Thresh);
+  ApplyAtaSmartQuirks(Info, 'Legacy HDD');
+  Check(Info.Attributes[0].RawDisplay = '300000 ч (полумин.)', 'half-minute counter: ' + Info.Attributes[0].RawDisplay);
+
+  // Seconds counter: 720,000,000 s = 200,000 h.
+  ClearBuffers;
+  PutAttr(0, 9, 0, 0, 720000000);
+  Info := ParseAtaSmart(Buf, Thresh);
+  ApplyAtaSmartQuirks(Info, 'Legacy HDD');
+  Check(Info.Attributes[0].RawDisplay = '200000 ч (сек.)', 'seconds counter: ' + Info.Attributes[0].RawDisplay);
+
+  // Completely implausible raw value stays visible but marked uncertain.
+  ClearBuffers;
+  PutAttr(0, 9, 0, 0, (UInt64($FFFFFFFF) shl 32) or $FFFFFFFF);
+  Info := ParseAtaSmart(Buf, Thresh);
+  ApplyAtaSmartQuirks(Info, 'Unknown Drive');
+  Check(Pos('(?)', Info.Attributes[0].RawDisplay) > 0, 'unknown hours marked uncertain: ' + Info.Attributes[0].RawDisplay);
 end;
 
 procedure TestNvmeHealth;
