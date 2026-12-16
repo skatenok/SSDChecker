@@ -89,9 +89,14 @@ end;
 
 procedure TestAtaSmart;
 var
-  Buf: TBytes;
+  Buf, Thresh: TBytes;
   Info: TSmartInfo;
-  procedure PutAttr(AIndex: Integer; AId, AValue, AWorst, AThreshold: Byte; ARaw: UInt64);
+  procedure ClearBuffers;
+  begin
+    FillChar(PByte(Buf)^, 512, 0);
+    FillChar(PByte(Thresh)^, 512, 0);
+  end;
+  procedure PutAttr(AIndex: Integer; AId, AValue, AWorst: Byte; ARaw: UInt64);
   var
     Off: Integer;
   begin
@@ -99,65 +104,96 @@ var
     Buf[Off] := AId;
     Buf[Off + 3] := AValue;
     Buf[Off + 4] := AWorst;
-    Buf[Off + 5] := AThreshold;
-    Buf[Off + 6] := Byte(ARaw and $FF);
-    Buf[Off + 7] := Byte((ARaw shr 8) and $FF);
-    Buf[Off + 8] := Byte((ARaw shr 16) and $FF);
-    Buf[Off + 9] := Byte((ARaw shr 24) and $FF);
-    Buf[Off + 10] := Byte((ARaw shr 32) and $FF);
-    Buf[Off + 11] := Byte((ARaw shr 40) and $FF);
+    Buf[Off + 5] := Byte(ARaw and $FF);
+    Buf[Off + 6] := Byte((ARaw shr 8) and $FF);
+    Buf[Off + 7] := Byte((ARaw shr 16) and $FF);
+    Buf[Off + 8] := Byte((ARaw shr 24) and $FF);
+    Buf[Off + 9] := Byte((ARaw shr 32) and $FF);
+    Buf[Off + 10] := Byte((ARaw shr 40) and $FF);
+  end;
+  procedure PutThreshold(AIndex: Integer; AId, AThreshold: Byte);
+  var
+    Off: Integer;
+  begin
+    Off := 2 + AIndex * 12;
+    Thresh[Off] := AId;
+    Thresh[Off + 1] := AThreshold;
   end;
 begin
   WriteLn('ATA SMART parser');
   SetLength(Buf, 512);
-  FillChar(PByte(Buf)^, 512, 0);
-  PutAttr(0, 5, 100, 100, 10, 0);
-  PutAttr(1, 194, 70, 50, 0, 40);
-  Info := ParseAtaSmart(Buf);
+  SetLength(Thresh, 512);
+
+  // Standard 12-byte attribute layout plus separate READ THRESHOLDS page.
+  ClearBuffers;
+  PutAttr(0, 5, 100, 100, 0);
+  PutAttr(1, 194, 70, 50, 40);
+  PutThreshold(0, 5, 10);
+  Info := ParseAtaSmart(Buf, Thresh);
   Check(Info.Available and (Length(Info.Attributes) = 2), 'two attributes parsed');
   Check(Info.Overall = hlGood, 'healthy attributes -> good');
   Check(Info.Attributes[1].RawDisplay.StartsWith('40'), 'temperature raw display: ' + Info.Attributes[1].RawDisplay);
 
-  FillChar(PByte(Buf)^, 512, 0);
-  PutAttr(0, 5, 100, 100, 10, 0);
-  PutAttr(1, 197, 100, 100, 5, 2);
-  Info := ParseAtaSmart(Buf);
+  ClearBuffers;
+  PutAttr(0, 5, 100, 100, 0);
+  PutAttr(1, 197, 100, 100, 2);
+  PutThreshold(0, 5, 10);
+  PutThreshold(1, 197, 5);
+  Info := ParseAtaSmart(Buf, Thresh);
   Check(Info.Overall = hlWarning, 'pending sectors raw>0 -> warning');
 
-  FillChar(PByte(Buf)^, 512, 0);
-  PutAttr(0, 231, 5, 5, 10, 0);
-  Info := ParseAtaSmart(Buf);
+  ClearBuffers;
+  PutAttr(0, 231, 5, 5, 0);
+  PutThreshold(0, 231, 10);
+  Info := ParseAtaSmart(Buf, Thresh);
   Check(Info.Overall = hlBad, 'value below threshold -> bad');
 
   // ADATA-style attribute 232: normalized VALUE=0 is reserved/unknown and
   // raw=0 with VALUE>0 must display the normalized remaining percentage.
-  FillChar(PByte(Buf)^, 512, 0);
-  PutAttr(0, 232, 0, 0, 10, 0);
-  Info := ParseAtaSmart(Buf);
+  ClearBuffers;
+  PutAttr(0, 232, 0, 0, 0);
+  PutThreshold(0, 232, 10);
+  Info := ParseAtaSmart(Buf, Thresh);
   Check(Info.Overall = hlGood, 'attribute 232 value=0 does not fail health');
-  FillChar(PByte(Buf)^, 512, 0);
-  PutAttr(0, 232, 100, 100, 10, 0);
-  Info := ParseAtaSmart(Buf);
+  ClearBuffers;
+  PutAttr(0, 232, 100, 100, 0);
+  PutThreshold(0, 232, 10);
+  Info := ParseAtaSmart(Buf, Thresh);
   Check((Info.Overall = hlGood) and (Info.Attributes[0].RawDisplay = '100% (норм.)'),
     'attribute 232 raw=0 shows normalized value: ' + Info.Attributes[0].RawDisplay);
   // ADATA SU650 reports VALUE=100, WORST=100, THRESH=100 for attribute 232.
-  FillChar(PByte(Buf)^, 512, 0);
-  PutAttr(0, 232, 100, 100, 100, 0);
-  Info := ParseAtaSmart(Buf);
+  ClearBuffers;
+  PutAttr(0, 232, 100, 100, 0);
+  PutThreshold(0, 232, 100);
+  Info := ParseAtaSmart(Buf, Thresh);
   Check((Info.Overall = hlGood) and (Info.Attributes[0].Status = sasOk),
     'ADATA attribute 232 100/100/100 is healthy');
 
   // SMI SM2258XT/SM2259XT style table: informational attributes have thresholds
   // greater than their normalized value and must not mark the drive as failing.
-  FillChar(PByte(Buf)^, 512, 0);
-  PutAttr(0, 9, 100, 100, 184, 80);
-  PutAttr(1, 12, 100, 100, 151, 6);
-  PutAttr(2, 173, 96, 96, 41, 0);
-  PutAttr(3, 246, 100, 100, 76, 169809710);
-  PutAttr(4, 247, 100, 100, 114, 5306553);
-  Info := ParseAtaSmart(Buf);
+  ClearBuffers;
+  PutAttr(0, 9, 100, 100, 80);
+  PutThreshold(0, 9, 184);
+  PutAttr(1, 12, 100, 100, 6);
+  PutThreshold(1, 12, 151);
+  PutAttr(2, 173, 96, 96, 0);
+  PutThreshold(2, 173, 41);
+  PutAttr(3, 246, 100, 100, 169809710);
+  PutThreshold(3, 246, 76);
+  PutAttr(4, 247, 100, 100, 5306553);
+  PutThreshold(4, 247, 114);
+  Info := ParseAtaSmart(Buf, Thresh);
   Check(Info.Overall = hlGood, 'informational attributes do not fail health');
   Check(Pos('Silicon Motion', Info.ControllerHint) > 0, 'SMI controller hint: ' + Info.ControllerHint);
+
+  // Crucial BX500 (CT2000BX500SSD1): attribute 9 raw 0x50CA = 20682 hours.
+  // Previously raw byte 0 (0xCA = 202) was misread as the threshold and the
+  // next five bytes as the raw value, displaying "80 ч".
+  ClearBuffers;
+  PutAttr(0, 9, 100, 100, $50CA);
+  Info := ParseAtaSmart(Buf, Thresh);
+  Check(Info.Attributes[0].RawDisplay = '20682 ч', 'BX500 power-on hours: ' + Info.Attributes[0].RawDisplay);
+  Check((Info.Attributes[0].Threshold = 0) and (Info.Attributes[0].Status = sasOk), 'BX500 attr 9 threshold/status');
 end;
 
 procedure TestNvmeHealth;

@@ -8,7 +8,8 @@ uses
   System.SysUtils, SSD.Types;
 
 function ParseAtaIdentify(const Buf: TBytes): TAtaIdentifyInfo;
-function ParseAtaSmart(const Buf: TBytes): TSmartInfo;
+function ParseAtaSmart(const Buf: TBytes): TSmartInfo; overload;
+function ParseAtaSmart(const Buf, AThresholds: TBytes): TSmartInfo; overload;
 function ParseNvmeHealthLog(const Buf: TBytes): TNvmeHealth;
 function NvmeCriticalWarningText(AWarning: Byte): string;
 function AtaAttrName(AId: Byte): string;
@@ -178,12 +179,20 @@ end;
 
 function ParseAtaSmart(const Buf: TBytes): TSmartInfo;
 var
+  NoThresholds: TBytes;
+begin
+  Result := ParseAtaSmart(Buf, NoThresholds);
+end;
+
+function ParseAtaSmart(const Buf, AThresholds: TBytes): TSmartInfo;
+var
   I, Off: Integer;
   A: TSmartAttr;
   Raw: UInt64;
   AnyFail, AnyWarn: Boolean;
   FailCnt, WarnCnt: Integer;
   Has173, Has246, Has248, Has251: Boolean;
+  Thresholds: array[0..255] of Byte;
 begin
   Result := Default(TSmartInfo);
   if Length(Buf) < 362 then
@@ -191,6 +200,17 @@ begin
     Result.ErrorMessage := 'ATA SMART: недостаточно данных';
     Exit;
   end;
+  // ATA SMART READ THRESHOLDS has the same 30 x 12-byte table layout as
+  // READ DATA, but byte 1 of each entry holds the threshold and the rest is
+  // reserved. Thresholds are not part of the READ DATA attribute entries.
+  FillChar(Thresholds, SizeOf(Thresholds), 0);
+  if Length(AThresholds) >= 362 then
+    for I := 0 to 29 do
+    begin
+      Off := 2 + I * 12;
+      if AThresholds[Off] <> 0 then
+        Thresholds[AThresholds[Off]] := AThresholds[Off + 1];
+    end;
   Result.Available := True;
   // Some controllers (e.g. Silicon Motion) embed the controller name in SMART data
   Result.ControllerHint := FindAsciiHint(Buf,
@@ -223,10 +243,11 @@ begin
     // A.Flags = Buf[Off+1] or Buf[Off+2] shl 8;
     A.Value := Buf[Off + 3];
     A.Worst := Buf[Off + 4];
-    A.Threshold := Buf[Off + 5];
-    Raw := UInt64(Buf[Off + 6]) or (UInt64(Buf[Off + 7]) shl 8) or
-      (UInt64(Buf[Off + 8]) shl 16) or (UInt64(Buf[Off + 9]) shl 24) or
-      (UInt64(Buf[Off + 10]) shl 32) or (UInt64(Buf[Off + 11]) shl 40);
+    A.Threshold := Thresholds[A.Id];
+    // ATA SMART attribute entry: 6 raw bytes at offsets 5..10.
+    Raw := UInt64(Buf[Off + 5]) or (UInt64(Buf[Off + 6]) shl 8) or
+      (UInt64(Buf[Off + 7]) shl 16) or (UInt64(Buf[Off + 8]) shl 24) or
+      (UInt64(Buf[Off + 9]) shl 32) or (UInt64(Buf[Off + 10]) shl 40);
     A.Raw := Raw;
     A.RawHex := IntToHex(Raw, 12);
     A.Name := AtaAttrName(A.Id);

@@ -1130,7 +1130,7 @@ end;
 
 function TStorageDevice.ReadAtaSmart: TSmartInfo;
 var
-  Data, ScsiData: TBytes;
+  Data, Thresh, ScsiData: TBytes;
   Err, ScsiErr: string;
   TF: TAtaTaskfile;
 begin
@@ -1154,7 +1154,25 @@ begin
   end;
   if Length(Data) = 512 then
     SaveDiagDump('ata_smart.bin', Data);
-  Result := ParseAtaSmart(Data);
+
+  // ATA SMART READ THRESHOLDS (subcommand 0xD1). The threshold values live
+  // in a separate 512-byte table; a failure here just leaves them unknown (0).
+  SetLength(Thresh, 0);
+  TF := MakeAtaTaskfile($B0, $D1, 1, 1, $4F, $C2, $A0);
+  if not AtaPassThrough(TF, nil, 512, Thresh, Err) or (Length(Thresh) <> 512) then
+  begin
+    SetLength(Thresh, 0);
+    TF := MakeAtaTaskfile($B0, $D1, 1, 0, $4F, $C2, $A0);
+    if not AtaPassThrough(TF, nil, 512, Thresh, Err) or (Length(Thresh) <> 512) then
+      SetLength(Thresh, 0);
+  end;
+  if Length(Thresh) = 512 then
+  begin
+    SaveDiagDump('ata_smart_thresholds.bin', Thresh);
+    Result := ParseAtaSmart(Data, Thresh);
+  end
+  else
+    Result := ParseAtaSmart(Data);
 end;
 
 function TStorageDevice.NvmeSecureErase(AKind: TSecureEraseKind; out AError: string): Boolean;
