@@ -194,6 +194,22 @@ begin
   Info := ParseAtaSmart(Buf, Thresh);
   Check(Info.Attributes[0].RawDisplay = '20682 ч', 'BX500 power-on hours: ' + Info.Attributes[0].RawDisplay);
   Check((Info.Attributes[0].Threshold = 0) and (Info.Attributes[0].Status = sasOk), 'BX500 attr 9 threshold/status');
+
+  // Intel 520 (SSDSC2CW, firmware 400i): msec24hour32 raw format
+  // (low 32 bits hours, high 16 bits milliseconds) plus the firmware offset
+  // bug of 894794 hours: 0x000EABBD = 961469 -> 961469 - 894794 = 66675 h.
+  ClearBuffers;
+  PutAttr(0, 9, 0, 0, (UInt64($27A2) shl 32) or $0EABBD);
+  Info := ParseAtaSmart(Buf, Thresh);
+  ApplyAtaSmartQuirks(Info, 'INTEL SSDSC2CW120A3');
+  Check(Info.Attributes[0].RawDisplay = '66675 ч', 'Intel 520 power-on hours: ' + Info.Attributes[0].RawDisplay);
+
+  // Fixed firmware without the 894794 offset (e.g. 27265 real hours).
+  ClearBuffers;
+  PutAttr(0, 9, 0, 0, (UInt64($27A2) shl 32) or 27265);
+  Info := ParseAtaSmart(Buf, Thresh);
+  ApplyAtaSmartQuirks(Info, 'INTEL SSDSC2CW180A');
+  Check(Info.Attributes[0].RawDisplay = '27265 ч', 'Intel 520 fixed firmware hours: ' + Info.Attributes[0].RawDisplay);
 end;
 
 procedure TestNvmeHealth;

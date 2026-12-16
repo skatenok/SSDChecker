@@ -1173,6 +1173,7 @@ begin
   end
   else
     Result := ParseAtaSmart(Data);
+  ApplyAtaSmartQuirks(Result, FInfo.Model);
 end;
 
 function TStorageDevice.NvmeSecureErase(AKind: TSecureEraseKind; out AError: string): Boolean;

@@ -11,6 +11,7 @@ function ParseAtaIdentify(const Buf: TBytes): TAtaIdentifyInfo;
 function ParseAtaSmart(const Buf: TBytes): TSmartInfo; overload;
 function ParseAtaSmart(const Buf, AThresholds: TBytes): TSmartInfo; overload;
 function ParseNvmeHealthLog(const Buf: TBytes): TNvmeHealth;
+procedure ApplyAtaSmartQuirks(var AInfo: TSmartInfo; const AModel: string);
 function NvmeCriticalWarningText(AWarning: Byte): string;
 function AtaAttrName(AId: Byte): string;
 
@@ -339,6 +340,31 @@ begin
     Result.Overall := hlGood;
     Result.Summary := 'SMART-атрибуты в норме.';
   end;
+end;
+
+procedure ApplyAtaSmartQuirks(var AInfo: TSmartInfo; const AModel: string);
+var
+  I: Integer;
+  M: string;
+  Raw, Hours: UInt64;
+begin
+  M := UpperCase(Trim(AModel));
+  for I := 0 to High(AInfo.Attributes) do
+    if AInfo.Attributes[I].Id = 9 then
+    begin
+      Raw := AInfo.Attributes[I].Raw;
+      // Intel 520/330 (SandForce) store Power-On Hours in msec24hour32
+      // format: low 32 bits = hours, high 16 bits = milliseconds of the
+      // current hour. Firmware 400i/300i also adds a constant offset of
+      // 894794 hours (well-known Intel firmware bug).
+      if (Pos('INTEL SSDSC2CW', M) = 1) or (Pos('INTEL SSDSC2CT', M) = 1) then
+      begin
+        Hours := Raw and $FFFFFFFF;
+        if Hours >= 894794 then
+          Dec(Hours, 894794);
+        AInfo.Attributes[I].RawDisplay := Format('%d ч', [Hours]);
+      end;
+    end;
 end;
 
 function NvmeCriticalWarningText(AWarning: Byte): string;
