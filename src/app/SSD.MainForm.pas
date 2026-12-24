@@ -50,7 +50,10 @@ type
     pcMain: TPageControl;
     // Overview
     tabOverview, tabHealth, tabFlash, tabTools, tabReport: TTabSheet;
-    pnlOvTop, pnlOvController, pnlHealthTop, pnlFlashTop, pnlToolsTop: TPanel;
+    pnlOvUpper, pnlOvLower, pnlOvTop, pnlOvController, pnlHealthTop, pnlFlashTop, pnlToolsTop: TPanel;
+    spOvSplit, spHealthSplit, spFlashSplit: TSplitter;
+    FColDragLV: TListView;
+    FColDragCol, FColDragStartX, FColDragStartWidth: Integer;
     btnFullScan: TPanel;
     lblScanHint, lblOverviewController, lblHealthHint, lblController: TLabel;
     lblForcePrompt, lblForceNote: TLabel;
@@ -96,6 +99,8 @@ type
     FUpdateThread: TThread;
     FUpdateBusy, FUpdateManual, FAutoUpdateChecked: Boolean;
     FShownInit: Boolean;
+    FOvSplitInit: Boolean;
+    FInitOvSplitPending: Boolean;
     FScale: Double;
     FDriveFilter: Integer;
     FThemeLight: Boolean;
@@ -109,6 +114,17 @@ type
       const AWidths: array of Integer): TListView;
     function NewInfoMemo(AParent: TWinControl; ALeft, ATop, AWidth, AHeight: Integer): TMemo;
     function NewTab(const ACaption: string): TTabSheet;
+    function NewSplitter(AParent: TWinControl; AAlign: TAlign): TSplitter;
+    procedure SplitterPaint(Sender: TObject);
+    procedure pcMainDrawTab(Control: TCustomTabControl; TabIndex: Integer; const Rect: TRect; Active: Boolean);
+    function TableFlexCol(ALV: TListView): Integer;
+    function ColumnMinWidth(ALV: TListView; ACol: Integer): Integer;
+    function ColumnBoundaryAt(ALV: TListView; X: Integer): Integer;
+    procedure ApplyColumnWidth(ALV: TListView; ACol, ANewWidth: Integer);
+    procedure LVColumnMouseDown(Sender: TObject; Button: TMouseButton; Shift: TShiftState; X, Y: Integer);
+    procedure LVColumnMouseMove(Sender: TObject; Shift: TShiftState; X, Y: Integer);
+    procedure LVColumnMouseUp(Sender: TObject; Button: TMouseButton; Shift: TShiftState; X, Y: Integer);
+    procedure LVColumnMouseLeave(Sender: TObject);
     procedure BuildUI;
     procedure ApplyDesignScale;
     procedure DetachParentFonts(AControl: TControl);
@@ -334,6 +350,277 @@ begin
   Result.Caption := ACaption;
 end;
 
+function TMainForm.NewSplitter(AParent: TWinControl; AAlign: TAlign): TSplitter;
+begin
+  Result := TSplitter.Create(Self);
+  Result.Parent := AParent;
+  Result.Align := AAlign;
+  Result.AutoSnap := False;
+  Result.ResizeStyle := rsUpdate;
+  Result.Beveled := False;
+  Result.StyleElements := [];
+  Result.MinSize := PX(60);
+  if AAlign in [alLeft, alRight] then
+  begin
+    Result.Width := 6;
+    Result.Cursor := crHSplit;
+  end
+  else
+  begin
+    Result.Height := 6;
+    Result.Cursor := crVSplit;
+  end;
+  Result.OnPaint := SplitterPaint;
+end;
+
+procedure TMainForm.SplitterPaint(Sender: TObject);
+var
+  S: TSplitter;
+  CX, CY: Integer;
+begin
+  S := Sender as TSplitter;
+  S.Canvas.Brush.Color := FPal.ControllerBarBg;
+  S.Canvas.FillRect(S.ClientRect);
+  S.Canvas.Pen.Color := FPal.SectionTitle;
+  S.Canvas.Pen.Width := 2;
+  CX := S.ClientWidth div 2;
+  CY := S.ClientHeight div 2;
+  if S.Width >= S.Height then
+  begin
+    // Горизонтальный разделитель: короткая полоска-захват по центру.
+    S.Canvas.MoveTo(CX - 18, CY);
+    S.Canvas.LineTo(CX + 18, CY);
+  end
+  else
+  begin
+    // Вертикальный разделитель: короткая полоска-захват по центру.
+    S.Canvas.MoveTo(CX, CY - 18);
+    S.Canvas.LineTo(CX, CY + 18);
+  end;
+end;
+
+procedure TMainForm.pcMainDrawTab(Control: TCustomTabControl; TabIndex: Integer;
+  const Rect: TRect; Active: Boolean);
+var
+  R, Inner, TextR: TRect;
+  C: TCanvas;
+  Caption: string;
+begin
+  C := Control.Canvas;
+  if (Control is TPageControl) and (TabIndex >= 0) and
+     (TabIndex < TPageControl(Control).PageCount) then
+    Caption := TPageControl(Control).Pages[TabIndex].Caption
+  else
+    Caption := '';
+
+  R := Rect;
+  // Фон полосы вкладок и контрастная рамка, чтобы вкладки читались как вкладки.
+  C.Brush.Style := bsSolid;
+  C.Pen.Style := psSolid;
+  C.Pen.Width := 1;
+  C.Brush.Color := FPal.MainBg;
+  C.FillRect(R);
+
+  Inner := R;
+  InflateRect(Inner, -1, -1);
+  if Inner.Right <= Inner.Left then
+    Exit;
+
+  if Active then
+  begin
+    C.Brush.Color := FPal.Accent;
+    C.Pen.Color := FPal.AccentHover;
+  end
+  else
+  begin
+    C.Brush.Color := FPal.SegBg;
+    C.Pen.Color := FPal.SectionTitle;
+  end;
+  C.Rectangle(Inner);
+
+  C.Brush.Style := bsClear;
+  if Control is TPageControl then
+    C.Font.Assign(TPageControl(Control).Font)
+  else
+    C.Font.Assign(Self.Font);
+  if Active then
+  begin
+    C.Font.Style := [];
+    C.Font.Color := FPal.AccentText;
+  end
+  else
+  begin
+    C.Font.Style := [];
+    C.Font.Color := FPal.Text;
+  end;
+  TextR := Inner;
+  SetBkMode(C.Handle, TRANSPARENT);
+  DrawText(C.Handle, PChar(Caption), Length(Caption), TextR,
+    DT_CENTER or DT_VCENTER or DT_SINGLELINE or DT_END_ELLIPSIS);
+  C.Brush.Style := bsSolid;
+end;
+
+function TMainForm.TableFlexCol(ALV: TListView): Integer;
+begin
+  if ALV = lvOverview then
+    Result := 1
+  else if ALV = lvHealth then
+    Result := 2
+  else if ALV = lvBanks then
+    Result := 2
+  else
+    Result := -1;
+end;
+
+function TMainForm.ColumnMinWidth(ALV: TListView; ACol: Integer): Integer;
+begin
+  if ALV = lvOverview then
+  begin
+    if ACol = 0 then
+      Result := PX(100)
+    else
+      Result := PX(140);
+  end
+  else if ALV = lvHealth then
+  begin
+    case ACol of
+      0: Result := PX(48);
+      1: Result := PX(110);
+      2: Result := PX(160);
+      3, 4: Result := PX(80);
+    else
+      Result := PX(60);
+    end;
+  end
+  else if ALV = lvBanks then
+  begin
+    case ACol of
+      0: Result := PX(60);
+      1: Result := PX(160);
+      2: Result := PX(160);
+    else
+      Result := PX(60);
+    end;
+  end
+  else
+    Result := PX(60);
+end;
+
+procedure TMainForm.ApplyColumnWidth(ALV: TListView; ACol, ANewWidth: Integer);
+var
+  Flex, OldW, Delta, MinW, MinFlex, MaxW: Integer;
+begin
+  if (ALV = nil) or (ACol < 0) or (ACol >= ALV.Columns.Count) then
+    Exit;
+  Flex := TableFlexCol(ALV);
+  MinW := ColumnMinWidth(ALV, ACol);
+  OldW := ALV.Columns[ACol].Width;
+  if ANewWidth < MinW then
+    ANewWidth := MinW;
+
+  if (Flex >= 0) and (Flex < ALV.Columns.Count) and (ACol < Flex) then
+  begin
+    // Гибкая колонка справа забирает/отдаёт разницу, сохраняя общую ширину.
+    MinFlex := ColumnMinWidth(ALV, Flex);
+    MaxW := OldW + Max(0, ALV.Columns[Flex].Width - MinFlex);
+    if ANewWidth > MaxW then
+      ANewWidth := MaxW;
+    if ANewWidth < MinW then
+      ANewWidth := MinW;
+    Delta := ANewWidth - OldW;
+    if Delta = 0 then
+      Exit;
+    ALV.Columns[ACol].Width := ANewWidth;
+    ALV.Columns[Flex].Width := Max(MinFlex, ALV.Columns[Flex].Width - Delta);
+  end
+  else
+    ALV.Columns[ACol].Width := ANewWidth;
+end;
+
+function TMainForm.ColumnBoundaryAt(ALV: TListView; X: Integer): Integer;
+var
+  I, Edge, Dist, BestDist, HitSlop: Integer;
+begin
+  Result := -1;
+  if (ALV = nil) or (ALV.Columns.Count < 2) then
+    Exit;
+  HitSlop := Max(4, PX(6));
+  Edge := 0;
+  BestDist := HitSlop + 1;
+  for I := 0 to ALV.Columns.Count - 2 do
+  begin
+    Inc(Edge, ALV.Columns[I].Width);
+    Dist := Abs(X - Edge);
+    if Dist < BestDist then
+    begin
+      BestDist := Dist;
+      Result := I;
+    end;
+  end;
+end;
+
+procedure TMainForm.LVColumnMouseDown(Sender: TObject; Button: TMouseButton;
+  Shift: TShiftState; X, Y: Integer);
+var
+  LV: TListView;
+  B: Integer;
+begin
+  if (Button <> mbLeft) or not (Sender is TListView) then
+    Exit;
+  LV := Sender as TListView;
+  B := ColumnBoundaryAt(LV, X);
+  if B < 0 then
+    Exit;
+  FColDragLV := LV;
+  FColDragCol := B;
+  FColDragStartX := Mouse.CursorPos.X;
+  FColDragStartWidth := LV.Columns[B].Width;
+  LV.Cursor := crHSplit;
+  SetCapture(LV.Handle);
+end;
+
+procedure TMainForm.LVColumnMouseMove(Sender: TObject; Shift: TShiftState;
+  X, Y: Integer);
+var
+  LV: TListView;
+  B: Integer;
+begin
+  if not (Sender is TListView) then
+    Exit;
+  LV := Sender as TListView;
+  if FColDragLV = LV then
+  begin
+    if ssLeft in Shift then
+      ApplyColumnWidth(LV, FColDragCol,
+        FColDragStartWidth + (Mouse.CursorPos.X - FColDragStartX));
+    Exit;
+  end;
+  if FColDragLV <> nil then
+    Exit;
+  B := ColumnBoundaryAt(LV, X);
+  if B >= 0 then
+    LV.Cursor := crHSplit
+  else
+    LV.Cursor := crDefault;
+end;
+
+procedure TMainForm.LVColumnMouseUp(Sender: TObject; Button: TMouseButton;
+  Shift: TShiftState; X, Y: Integer);
+begin
+  if (FColDragLV <> nil) and (Sender = FColDragLV) then
+  begin
+    FColDragLV := nil;
+    ReleaseCapture;
+    TListView(Sender).Cursor := crDefault;
+  end;
+end;
+
+procedure TMainForm.LVColumnMouseLeave(Sender: TObject);
+begin
+  if (FColDragLV = nil) and (Sender is TListView) then
+    TListView(Sender).Cursor := crDefault;
+end;
+
 { ---------------------------------------------------------------------------
   UI construction
   --------------------------------------------------------------------------- }
@@ -445,7 +732,7 @@ begin
   pnlLeft := TPanel.Create(Self);
   pnlLeft.Parent := Self;
   pnlLeft.Align := alLeft;
-  pnlLeft.Width := 336;
+  pnlLeft.Width := 310;
   pnlLeft.BevelOuter := bvNone;
   pnlLeft.StyleElements := [];
   pnlLeft.Color := FPal.LeftBg;
@@ -467,7 +754,7 @@ begin
   lbDrives.Parent := pnlLeft;
   lbDrives.Left := 0;
   lbDrives.Top := 44;
-  lbDrives.Width := 336;
+  lbDrives.Width := 310;
   lbDrives.Height := 850 - 72 - 44 - 64;
   lbDrives.Anchors := [akLeft, akTop, akRight, akBottom];
   lbDrives.Style := lbOwnerDrawFixed;
@@ -480,7 +767,7 @@ begin
   lbDrives.OnClick := lbDrivesClick;
 
   lblDrivesHint := NewLabel(pnlLeft, 'Для SMART и Flash ID нужны права администратора', 18, 690, 8, False, FPal.HintDim);
-  lblDrivesHint.Width := 300;
+  lblDrivesHint.Width := 274;
   lblDrivesHint.Height := 44;
   lblDrivesHint.WordWrap := True;
   lblDrivesHint.AutoSize := False;
@@ -509,7 +796,7 @@ begin
   lblBadge.Parent := pnlDrive;
   lblBadge.Width := 200;
   lblBadge.Height := 38;
-  lblBadge.Left := 1320 - 336 - 200 - 26;
+  lblBadge.Left := 1320 - 310 - 200 - 26;
   lblBadge.Top := 22;
   lblBadge.Anchors := [akTop, akRight];
   lblBadge.BevelOuter := bvNone;
@@ -540,6 +827,11 @@ begin
   pcMain.Align := alClient;
   pcMain.AlignWithMargins := True;
   pcMain.Margins.SetBounds(14, 0, 14, 12);
+  // Вкладки расположены сверху, чтобы не терялись в нижней части окна;
+  // высота полосы вкладок уменьшается на 20% без изменения шрифта.
+  pcMain.TabPosition := tpTop;
+  pcMain.OwnerDraw := True;
+  pcMain.OnDrawTab := pcMainDrawTab;
 
   tabOverview := NewTab('Обзор');
   tabHealth := NewTab('SMART');
@@ -628,14 +920,28 @@ end;
 
 procedure TMainForm.BuildOverviewTab;
 begin
+  // Перетаскиваемая граница между верхним и нижним блоками.
+  spOvSplit := NewSplitter(tabOverview, alTop);
+
+  // Верхний блок: таблица информации + полоса «Полная диагностика».
+  // Высота верхнего и нижнего блоков выравнивается в FixLayout при первом показе.
+  pnlOvUpper := TPanel.Create(Self);
+  pnlOvUpper.Parent := tabOverview;
+  pnlOvUpper.Align := alTop;
+  pnlOvUpper.Height := 380;
+  pnlOvUpper.BevelOuter := bvNone;
+  pnlOvUpper.ParentBackground := True;
+
   // 1) Information table on top
-  lvOverview := NewListView(tabOverview, ['Параметр', 'Значение'], [290, 880]);
-  lvOverview.Align := alTop;
+  lvOverview := NewListView(pnlOvUpper, ['Параметр', 'Значение'], [290, 880]);
+  lvOverview.Align := alClient;
   lvOverview.AlignWithMargins := True;
   lvOverview.Margins.SetBounds(4, 2, 4, 0);
-  lvOverview.Height := 356;
   lvOverview.OnKeyDown := lvOverviewKeyDown;
   lvOverview.OnMouseDown := lvOverviewMouseDown;
+  lvOverview.OnMouseMove := LVColumnMouseMove;
+  lvOverview.OnMouseUp := LVColumnMouseUp;
+  lvOverview.OnMouseLeave := LVColumnMouseLeave;
 
   FOverviewMenu := TPopupMenu.Create(Self);
   miOverviewCopyRow := TMenuItem.Create(FOverviewMenu);
@@ -653,11 +959,11 @@ begin
   FOverviewMenu.OnPopup := miOverviewMenuPopup;
   lvOverview.PopupMenu := FOverviewMenu;
 
-  // 2) "Полная диагностика" block under the information table
+  // 2) "Полная диагностика" band at the bottom of the upper block
   pnlOvTop := TPanel.Create(Self);
-  pnlOvTop.Parent := tabOverview;
-  pnlOvTop.Align := alTop;
-  pnlOvTop.Height := 76;
+  pnlOvTop.Parent := pnlOvUpper;
+  pnlOvTop.Align := alBottom;
+  pnlOvTop.Height := 46;
   pnlOvTop.BevelOuter := bvNone;
   pnlOvTop.ParentBackground := True;
 
@@ -684,10 +990,17 @@ begin
   btnFullScan.OnMouseEnter := btnFullScanMouseEnter;
   btnFullScan.OnMouseLeave := btnFullScanMouseLeave;
 
+  // Нижний блок: строка контроллера + сводка/рекомендации.
+  pnlOvLower := TPanel.Create(Self);
+  pnlOvLower.Parent := tabOverview;
+  pnlOvLower.Align := alClient;
+  pnlOvLower.BevelOuter := bvNone;
+  pnlOvLower.ParentBackground := True;
+
   // Accent bar with the detected controller model
   pnlOvController := TPanel.Create(Self);
-  pnlOvController.Parent := pnlOvTop;
-  pnlOvController.Align := alBottom;
+  pnlOvController.Parent := pnlOvLower;
+  pnlOvController.Align := alTop;
   pnlOvController.Height := 30;
   pnlOvController.BevelOuter := bvNone;
   pnlOvController.StyleElements := [];
@@ -695,9 +1008,8 @@ begin
   lblOverviewController := NewLabel(pnlOvController, 'Контроллер: нет данных', 12, 6, 10, True, FPal.ControllerAccent);
 
   // 3) Summary / recommendations / error messages at the bottom
-
   mmSummary := TMemo.Create(Self);
-  mmSummary.Parent := tabOverview;
+  mmSummary.Parent := pnlOvLower;
   mmSummary.Align := alClient;
   mmSummary.AlignWithMargins := True;
   mmSummary.Margins.SetBounds(4, 2, 4, 4);
@@ -708,6 +1020,13 @@ begin
   mmSummary.Font.Name := 'Consolas';
   mmSummary.Font.Size := 10;
   mmSummary.TabStop := False;
+
+  // TSplitter — TGraphicControl, поэтому в Controls[] он всегда раньше
+  // оконных панелей. Задаём разные начальные Top, чтобы VCL при первом
+  // выравнивании поставил разделитель под верхним блоком, а не над ним.
+  pnlOvUpper.Top := 0;
+  spOvSplit.Top := 1;
+  tabOverview.Realign;
 end;
 
 procedure TMainForm.BuildHealthTab;
@@ -724,6 +1043,9 @@ begin
   btnHealthRefresh.Anchors := [akTop, akRight];
   btnHealthRefresh.Left := 760 - 160;
 
+  // Перетаскиваемая граница между таблицей SMART и нижним блоком информации.
+  spHealthSplit := NewSplitter(tabHealth, alBottom);
+
   mmHealthInfo := TMemo.Create(Self);
   mmHealthInfo.Parent := tabHealth;
   mmHealthInfo.Align := alBottom;
@@ -739,10 +1061,13 @@ begin
   mmHealthInfo.TabStop := False;
 
   lvHealth := NewListView(tabHealth, ['ID', 'Атрибут', 'Raw / Значение', 'V / W / T', 'Статус'],
-    [58, 330, 420, 120, 120]);
+    [58, 300, 420, 120, 120]);
   lvHealth.Align := alClient;
   lvHealth.AlignWithMargins := True;
   lvHealth.Margins.SetBounds(4, 0, 4, 0);
+  mmHealthInfo.Top := 1;
+  spHealthSplit.Top := 0;
+  tabHealth.Realign;
 end;
 
 procedure TMainForm.BuildFlashTab;
@@ -815,6 +1140,9 @@ begin
   lblForceNote.Height := 18;
   lblForceNote.WordWrap := False;
 
+  // Перетаскиваемая граница между таблицей банков и нижним блоком Flash ID.
+  spFlashSplit := NewSplitter(tabFlash, alBottom);
+
   mmFlash := TMemo.Create(Self);
   mmFlash.Parent := tabFlash;
   mmFlash.Align := alBottom;
@@ -833,6 +1161,9 @@ begin
   lvBanks.Align := alClient;
   lvBanks.AlignWithMargins := True;
   lvBanks.Margins.SetBounds(4, 0, 4, 0);
+  mmFlash.Top := 1;
+  spFlashSplit.Top := 0;
+  tabFlash.Realign;
 end;
 
 procedure TMainForm.BuildToolsTab;
@@ -1257,6 +1588,15 @@ begin
   UpdateSegmentColors;
   lbDrives.Invalidate;
   lvOverview.Invalidate;
+  lvHealth.Invalidate;
+  lvBanks.Invalidate;
+  pcMain.Invalidate;
+  if spOvSplit <> nil then
+    spOvSplit.Invalidate;
+  if spHealthSplit <> nil then
+    spHealthSplit.Invalidate;
+  if spFlashSplit <> nil then
+    spFlashSplit.Invalidate;
   Invalidate;
 end;
 
@@ -1398,8 +1738,12 @@ var
   I, J, N: Integer;
   P: string;
   NoUpdate: Boolean;
+  R: TRect;
+  TabH: Integer;
+  FirstShow: Boolean;
 begin
   NoUpdate := False;
+  FirstShow := not FShownInit;
   if not FShownInit then
   begin
     FShownInit := True;
@@ -1409,11 +1753,22 @@ begin
     ForceTaskbarButton;
     ShowWindow(Handle, SW_SHOW);
   end;
+  // Уменьшаем именно высоту полосы вкладок на 20% от фактической,
+  // сохраняя масштаб и размер шрифта без изменений.
+  if (pcMain.TabHeight = 0) and (pcMain.PageCount > 0) then
+  begin
+    R := pcMain.TabRect(0);
+    TabH := R.Bottom - R.Top;
+    if TabH > 0 then
+      pcMain.TabHeight := Round(TabH * 0.8);
+  end;
   // Keep the window inside the working area on small / scaled screens
   if (Screen.WorkAreaRect.Width > 0) and (Width > Screen.WorkAreaRect.Width) then
     Width := Screen.WorkAreaRect.Width - PX(16);
   if (Screen.WorkAreaRect.Height > 0) and (Height > Screen.WorkAreaRect.Height) then
     Height := Screen.WorkAreaRect.Height - PX(16);
+  if FirstShow then
+    FInitOvSplitPending := True;
   FixLayout;
   // Make sure small/large window icons are set for the taskbar and Alt+Tab
   if Self.Icon.Handle <> 0 then
@@ -1530,9 +1885,36 @@ end;
 procedure TMainForm.FixLayout;
 var
   AdminLeft, AdminWidth: Integer;
+  Available, MinSide: Integer;
 begin
   if (pnlTop = nil) or (pnlFlashTop = nil) or (lbDrives = nil) then
     Exit;
+  // Overview: splitter between upper and lower blocks; equal heights initially.
+  if (pnlOvUpper <> nil) and (pnlOvLower <> nil) and (spOvSplit <> nil) then
+  begin
+    MinSide := PX(120);
+    spOvSplit.MinSize := MinSide;
+    Available := tabOverview.ClientHeight - spOvSplit.Height;
+    if Available >= MinSide * 2 then
+    begin
+      if not FOvSplitInit then
+      begin
+        if FInitOvSplitPending then
+        begin
+          pnlOvUpper.Height := Available div 2;
+          FOvSplitInit := True;
+          FInitOvSplitPending := False;
+        end;
+      end
+      else
+      begin
+        if pnlOvUpper.Height < MinSide then
+          pnlOvUpper.Height := MinSide;
+        if pnlOvUpper.Height > Available - MinSide then
+          pnlOvUpper.Height := Available - MinSide;
+      end;
+    end;
+  end;
   // Left column: drive list stretches down to the bottom-left hint
   lbDrives.Left := 0;
   lbDrives.Top := PX(44);
@@ -1584,20 +1966,15 @@ begin
   btnFlash.Left := cbController.Left + cbController.Width + PX(24);
   lblForceNote.Width := pnlFlashTop.ClientWidth - PX(8);
 
-  // Fit the last table column to the available width
+  // Гибкие колонки таблиц подстраиваются под доступную ширину;
+  // ширины остальных колонок сохраняются после ручного перетаскивания.
   if lvOverview.Columns.Count >= 2 then
-    lvOverview.Columns[1].Width := Max(PX(200), lvOverview.ClientWidth - lvOverview.Columns[0].Width - PX(28));
+    lvOverview.Columns[1].Width := Max(PX(140), lvOverview.ClientWidth - lvOverview.Columns[0].Width - PX(28));
   if lvHealth.Columns.Count >= 5 then
-  begin
-    lvHealth.Columns[0].Width := PX(58);
-    lvHealth.Columns[1].Width := PX(300);
-    lvHealth.Columns[3].Width := PX(120);
-    lvHealth.Columns[4].Width := PX(120);
-    lvHealth.Columns[2].Width := Max(PX(200), lvHealth.ClientWidth - lvHealth.Columns[0].Width -
+    lvHealth.Columns[2].Width := Max(PX(160), lvHealth.ClientWidth - lvHealth.Columns[0].Width -
       lvHealth.Columns[1].Width - lvHealth.Columns[3].Width - lvHealth.Columns[4].Width - PX(28));
-  end;
   if lvBanks.Columns.Count >= 3 then
-    lvBanks.Columns[2].Width := Max(PX(200), lvBanks.ClientWidth - lvBanks.Columns[0].Width -
+    lvBanks.Columns[2].Width := Max(PX(160), lvBanks.ClientWidth - lvBanks.Columns[0].Width -
       lvBanks.Columns[1].Width - PX(28));
 
   gbHmb.Width := pnlToolsTop.ClientWidth - gbHmb.Left - PX(2);
@@ -2251,6 +2628,7 @@ procedure TMainForm.lvOverviewMouseDown(Sender: TObject; Button: TMouseButton;
 var
   Item: TListItem;
 begin
+  LVColumnMouseDown(Sender, Button, Shift, X, Y);
   if Button = mbRight then
   begin
     Item := lvOverview.GetItemAt(X, Y);
@@ -2397,6 +2775,7 @@ procedure TMainForm.lvTableMouseDown(Sender: TObject; Button: TMouseButton;
 var
   Item: TListItem;
 begin
+  LVColumnMouseDown(Sender, Button, Shift, X, Y);
   if Button = mbRight then
   begin
     FContextList := Sender as TListView;
@@ -2490,6 +2869,9 @@ procedure TMainForm.InitCopyMenus;
     AList.PopupMenu := FTableMenu;
     AList.OnKeyDown := lvTableKeyDown;
     AList.OnMouseDown := lvTableMouseDown;
+    AList.OnMouseMove := LVColumnMouseMove;
+    AList.OnMouseUp := LVColumnMouseUp;
+    AList.OnMouseLeave := LVColumnMouseLeave;
   end;
 
 begin

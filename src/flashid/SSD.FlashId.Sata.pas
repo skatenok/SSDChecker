@@ -1197,43 +1197,23 @@ begin
   Result[9] := Byte(ALength and $FF);
 end;
 
-function S17SendDescriptor(Dev: TStorageDevice; const ADescriptor: TBytes;
-  out AError: string): Boolean;
-var
-  Cdb, Dummy: TBytes;
-  Err: string;
-begin
-  Result := False;
-  AError := '';
-  if Length(ADescriptor) <> S17_DESC_SIZE then
-  begin
-    AError := 'S17 descriptor has invalid size';
-    Exit;
-  end;
-  Cdb := S17MakeSecurityCdb($B5, $00C0, 64);
-  if not Dev.ScsiPassThrough(Cdb, ADescriptor, 0, Dummy, Err) then
-  begin
-    AError := 'VUC descriptor send: ' + Err;
-    Exit;
-  end;
-  Result := True;
-end;
+// Нативный ATA-транспорт VUC Phison S12/S17 (как в VLO phison_s12_flash_id):
+// AP-key выставляется ATA 0xE0, затем команды 0x31/0x21 с Feature F1..F4.
+const
+  S17_ATA_DEVICE = $A0;
+  S17_ATA_APKEY_DEVICE = $AF;
+  S17_ATA_FEAT_DESC = $F1;
+  S17_ATA_FEAT_WRITE = $F2;
+  S17_ATA_FEAT_READ = $F3;
+  S17_ATA_FEAT_STATUS = $F4;
 
-function S17ReadVucStatus(Dev: TStorageDevice; out AError: string): Boolean;
+function S17CheckVucStatus(const AStatus: TBytes; out AError: string): Boolean;
 var
-  Cdb, Status: TBytes;
-  Err: string;
   Code, SubCode: Byte;
 begin
   Result := False;
   AError := '';
-  Cdb := S17MakeSecurityCdb($A2, $00C3, 16);
-  if not Dev.ScsiPassThrough(Cdb, nil, 16, Status, Err) then
-  begin
-    AError := 'VUC status read: ' + Err;
-    Exit;
-  end;
-  if not S17ParseVucStatus(Status, Code, SubCode) then
+  if not S17ParseVucStatus(AStatus, Code, SubCode) then
   begin
     AError := 'VUC status reply is too short';
     Exit;
@@ -1246,21 +1226,220 @@ begin
   Result := True;
 end;
 
-function S17VucRead(Dev: TStorageDevice; AOpcode: Byte; AByteLen: Cardinal;
-  AExtra34: Cardinal; const ASessionKey: TBytes; out AData: TBytes;
+function S17AtaApKey(Dev: TStorageDevice; out AError: string): Boolean;
+var
+  TF: TAtaTaskfile;
+  Dummy: TBytes;
+begin
+  AError := '';
+  TF := MakeAtaTaskfile($E0, $00, $6F, $FE, $EF, $FA, S17_ATA_APKEY_DEVICE);
+  Result := Dev.AtaPassThrough(TF, nil, 0, Dummy, AError);
+  if not Result then
+    AError := 'AP-key: ' + AError;
+end;
+
+function S17AtaSendDescriptor(Dev: TStorageDevice; const ADescriptor: TBytes;
   out AError: string): Boolean;
 var
-  Desc, Cdb: TBytes;
+  TF: TAtaTaskfile;
+  Buf, Dummy: TBytes;
+begin
+  Result := False;
+  AError := '';
+  if Length(ADescriptor) <> S17_DESC_SIZE then
+  begin
+    AError := 'ATA: S17 descriptor has invalid size';
+    Exit;
+  end;
+  SetLength(Buf, 512);
+  FillChar(Buf[0], 512, 0);
+  Move(ADescriptor[0], Buf[0], S17_DESC_SIZE);
+  if not S17AtaApKey(Dev, AError) then
+    Exit;
+  TF := MakeAtaTaskfile($31, S17_ATA_FEAT_DESC, 1, 0, 0, 0, S17_ATA_DEVICE);
+  Result := Dev.AtaPassThrough(TF, Buf, 0, Dummy, AError);
+  if not Result then
+    AError := 'ATA descriptor write: ' + AError;
+end;
+
+function S17AtaReadSectors(Dev: TStorageDevice; ASectors: Integer;
+  out AData: TBytes; out AError: string): Boolean;
+var
+  TF: TAtaTaskfile;
+begin
+  Result := False;
+  SetLength(AData, 0);
+  AError := '';
+  if (ASectors <= 0) or (ASectors > 255) then
+  begin
+    AError := Format('ATA: invalid sector count %d', [ASectors]);
+    Exit;
+  end;
+  if not S17AtaApKey(Dev, AError) then
+    Exit;
+  TF := MakeAtaTaskfile($21, S17_ATA_FEAT_READ, Byte(ASectors), 0, 0, 0, S17_ATA_DEVICE);
+  Result := Dev.AtaPassThrough(TF, nil, Cardinal(ASectors) * 512, AData, AError);
+  if not Result then
+    AError := Format('ATA VUC read %d sector(s): %s', [ASectors, AError]);
+end;
+
+function S17AtaWriteSectors(Dev: TStorageDevice; const AData: TBytes;
+  out AError: string): Boolean;
+var
+  TF: TAtaTaskfile;
+  Buf, Dummy: TBytes;
+  Sectors: Integer;
+begin
+  Result := False;
+  AError := '';
+  if Length(AData) = 0 then
+  begin
+    AError := 'ATA: empty VUC write data';
+    Exit;
+  end;
+  Sectors := (Length(AData) + 511) div 512;
+  if Sectors > 255 then
+  begin
+    AError := Format('ATA: VUC write too large (%d bytes)', [Length(AData)]);
+    Exit;
+  end;
+  SetLength(Buf, Sectors * 512);
+  FillChar(Buf[0], Length(Buf), 0);
+  Move(AData[0], Buf[0], Length(AData));
+  if not S17AtaApKey(Dev, AError) then
+    Exit;
+  TF := MakeAtaTaskfile($31, S17_ATA_FEAT_WRITE, Byte(Sectors), 0, 0, 0, S17_ATA_DEVICE);
+  Result := Dev.AtaPassThrough(TF, Buf, 0, Dummy, AError);
+  if not Result then
+    AError := Format('ATA VUC write %d sector(s): %s', [Sectors, AError]);
+end;
+
+function S17AtaReadStatus(Dev: TStorageDevice; out AStatus: TBytes;
+  out AError: string): Boolean;
+var
+  TF: TAtaTaskfile;
+begin
+  Result := False;
+  SetLength(AStatus, 0);
+  AError := '';
+  if not S17AtaApKey(Dev, AError) then
+    Exit;
+  TF := MakeAtaTaskfile($21, S17_ATA_FEAT_STATUS, 1, 0, 0, 0, S17_ATA_DEVICE);
+  Result := Dev.AtaPassThrough(TF, nil, 512, AStatus, AError);
+  if not Result then
+    AError := 'ATA VUC status read: ' + AError;
+end;
+
+function S17AtaVucRead(Dev: TStorageDevice; const ADescriptor: TBytes;
+  AByteLen: Cardinal; out AData: TBytes; out AError: string): Boolean;
+var
+  Sectors: Integer;
+  Raw, Status: TBytes;
   Err: string;
 begin
   Result := False;
   SetLength(AData, 0);
   AError := '';
-  Desc := S17BuildVucDescriptor(AOpcode, S17_DESC_READ, AByteLen, AExtra34, 0);
-  if Length(ASessionKey) = 32 then
-    Desc := S17TransformVucDescriptor(Desc, ASessionKey);
-  SaveDiagDump(Format('s17_desc_%.2x.bin', [AOpcode]), Desc);
-  if not S17SendDescriptor(Dev, Desc, Err) then
+  if not S17AtaSendDescriptor(Dev, ADescriptor, Err) then
+  begin
+    AError := Err;
+    Exit;
+  end;
+  Sectors := (Integer(AByteLen) + 511) div 512;
+  if Sectors <= 0 then
+    Sectors := 1;
+  if not S17AtaReadSectors(Dev, Sectors, Raw, Err) then
+  begin
+    AError := Err;
+    Exit;
+  end;
+  if not S17AtaReadStatus(Dev, Status, Err) then
+  begin
+    AError := Err;
+    Exit;
+  end;
+  // VLO phison_s12_flash_id не разбирает содержимое F4-статуса, а проверяет
+  // только успешность ATA-команды; сохраняем ответ для диагностики.
+  SaveDiagDump('s17_ata_status.bin', Status);
+  SetLength(AData, Integer(AByteLen));
+  if AByteLen > 0 then
+    Move(Raw[0], AData[0], Integer(AByteLen));
+  Result := True;
+end;
+
+function S17AtaVucWriteBody(Dev: TStorageDevice; const AData: TBytes;
+  out AError: string): Boolean;
+var
+  Status: TBytes;
+  Err: string;
+begin
+  Result := False;
+  AError := '';
+  if not S17AtaWriteSectors(Dev, AData, Err) then
+  begin
+    AError := Err;
+    Exit;
+  end;
+  if not S17AtaReadStatus(Dev, Status, Err) then
+  begin
+    AError := Err;
+    Exit;
+  end;
+  SaveDiagDump('s17_ata_status.bin', Status);
+  Result := True;
+end;
+
+function S17ScsiSendDescriptor(Dev: TStorageDevice; const ADescriptor: TBytes;
+  out AError: string): Boolean;
+var
+  Cdb, Dummy: TBytes;
+  Err: string;
+begin
+  Result := False;
+  AError := '';
+  if Length(ADescriptor) <> S17_DESC_SIZE then
+  begin
+    AError := 'SCSI: S17 descriptor has invalid size';
+    Exit;
+  end;
+  Cdb := S17MakeSecurityCdb($B5, $00C0, 64);
+  if not Dev.ScsiPassThrough(Cdb, ADescriptor, 0, Dummy, Err) then
+  begin
+    AError := 'VUC descriptor send: ' + Err;
+    Exit;
+  end;
+  Result := True;
+end;
+
+function S17ScsiReadVucStatus(Dev: TStorageDevice; out AError: string): Boolean;
+var
+  Cdb, Status: TBytes;
+  Err: string;
+begin
+  Result := False;
+  AError := '';
+  Cdb := S17MakeSecurityCdb($A2, $00C3, 16);
+  if not Dev.ScsiPassThrough(Cdb, nil, 16, Status, Err) then
+  begin
+    AError := 'VUC status read: ' + Err;
+    Exit;
+  end;
+  if not S17CheckVucStatus(Status, AError) then
+    Exit;
+  Result := True;
+end;
+
+function S17ScsiVucRead(Dev: TStorageDevice; AOpcode: Byte;
+  const ADescriptor: TBytes; AByteLen: Cardinal; out AData: TBytes;
+  out AError: string): Boolean;
+var
+  Cdb: TBytes;
+  Err: string;
+begin
+  Result := False;
+  SetLength(AData, 0);
+  AError := '';
+  if not S17ScsiSendDescriptor(Dev, ADescriptor, Err) then
   begin
     AError := Err;
     Exit;
@@ -1271,7 +1450,7 @@ begin
     AError := Format('VUC 0x%.2X data read: %s', [AOpcode, Err]);
     Exit;
   end;
-  if not S17ReadVucStatus(Dev, Err) then
+  if not S17ScsiReadVucStatus(Dev, Err) then
   begin
     AError := Format('VUC 0x%.2X: %s', [AOpcode, Err]);
     Exit;
@@ -1285,16 +1464,15 @@ begin
   Result := True;
 end;
 
-function S17VucWrite(Dev: TStorageDevice; AOpcode: Byte; const AData: TBytes;
-  out AError: string): Boolean;
+function S17ScsiVucWrite(Dev: TStorageDevice; AOpcode: Byte;
+  const ADescriptor: TBytes; const AData: TBytes; out AError: string): Boolean;
 var
-  Desc, Cdb, Dummy: TBytes;
+  Cdb, Dummy: TBytes;
   Err: string;
 begin
   Result := False;
   AError := '';
-  Desc := S17BuildVucDescriptor(AOpcode, S17_DESC_WRITE, Length(AData), 0, 0);
-  if not S17SendDescriptor(Dev, Desc, Err) then
+  if not S17ScsiSendDescriptor(Dev, ADescriptor, Err) then
   begin
     AError := Err;
     Exit;
@@ -1305,7 +1483,7 @@ begin
     AError := Format('VUC 0x%.2X data write: %s', [AOpcode, Err]);
     Exit;
   end;
-  if not S17ReadVucStatus(Dev, Err) then
+  if not S17ScsiReadVucStatus(Dev, Err) then
   begin
     AError := Format('VUC 0x%.2X: %s', [AOpcode, Err]);
     Exit;
@@ -1313,15 +1491,15 @@ begin
   Result := True;
 end;
 
-function S17VucNoData(Dev: TStorageDevice; AOpcode: Byte; out AError: string): Boolean;
+function S17ScsiVucNoData(Dev: TStorageDevice; AOpcode: Byte;
+  const ADescriptor: TBytes; out AError: string): Boolean;
 var
-  Desc, Cdb, Zero, Dummy: TBytes;
+  Cdb, Zero, Dummy: TBytes;
   Err: string;
 begin
   Result := False;
   AError := '';
-  Desc := S17BuildVucDescriptor(AOpcode, S17_DESC_NODATA, 0, 0, 0);
-  if not S17SendDescriptor(Dev, Desc, Err) then
+  if not S17ScsiSendDescriptor(Dev, ADescriptor, Err) then
   begin
     AError := Err;
     Exit;
@@ -1335,12 +1513,111 @@ begin
     AError := Format('VUC 0x%.2X zero sector write: %s', [AOpcode, Err]);
     Exit;
   end;
-  if not S17ReadVucStatus(Dev, Err) then
+  if not S17ScsiReadVucStatus(Dev, Err) then
   begin
     AError := Format('VUC 0x%.2X: %s', [AOpcode, Err]);
     Exit;
   end;
   Result := True;
+end;
+
+function S17VucRead(Dev: TStorageDevice; AOpcode: Byte; AByteLen: Cardinal;
+  AExtra34: Cardinal; const ASessionKey: TBytes; out AData: TBytes;
+  out AError: string): Boolean;
+var
+  Desc: TBytes;
+  AtaErr, ScsiErr: string;
+begin
+  Result := False;
+  SetLength(AData, 0);
+  AError := '';
+  Desc := S17BuildVucDescriptor(AOpcode, S17_DESC_READ, AByteLen, AExtra34, 0);
+  if Length(ASessionKey) = 32 then
+    Desc := S17TransformVucDescriptor(Desc, ASessionKey);
+  SaveDiagDump(Format('s17_desc_%.2x.bin', [AOpcode]), Desc);
+
+  // Сначала нативный ATA VUC: на многих SATA-драйверах Windows SCSI
+  // pass-through отклоняется с ERROR_INVALID_FUNCTION (1).
+  if S17AtaVucRead(Dev, Desc, AByteLen, AData, AtaErr) then
+  begin
+    Result := True;
+    Exit;
+  end;
+
+  // Резервный путь — SCSI security protocol pass-through.
+  if S17ScsiVucRead(Dev, AOpcode, Desc, AByteLen, AData, ScsiErr) then
+  begin
+    Result := True;
+    Exit;
+  end;
+
+  AError := 'ATA: ' + AtaErr + '; SCSI: ' + ScsiErr;
+end;
+
+function S17VucWrite(Dev: TStorageDevice; AOpcode: Byte; const AData: TBytes;
+  out AError: string): Boolean;
+var
+  Desc: TBytes;
+  AtaErr, ScsiErr: string;
+begin
+  Result := False;
+  AError := '';
+  Desc := S17BuildVucDescriptor(AOpcode, S17_DESC_WRITE, Length(AData), 0, 0);
+  SaveDiagDump(Format('s17_desc_%.2x.bin', [AOpcode]), Desc);
+
+  // Если ATA-транспорт смог отправить дескриптор, не дублируем запись через SCSI.
+  if S17AtaSendDescriptor(Dev, Desc, AtaErr) then
+  begin
+    if not S17AtaVucWriteBody(Dev, AData, AtaErr) then
+    begin
+      AError := 'ATA: ' + AtaErr;
+      Exit;
+    end;
+    Result := True;
+    Exit;
+  end;
+
+  if S17ScsiVucWrite(Dev, AOpcode, Desc, AData, ScsiErr) then
+  begin
+    Result := True;
+    Exit;
+  end;
+
+  AError := 'ATA: ' + AtaErr + '; SCSI: ' + ScsiErr;
+end;
+
+function S17VucNoData(Dev: TStorageDevice; AOpcode: Byte; out AError: string): Boolean;
+var
+  Desc, Zero: TBytes;
+  AtaErr, ScsiErr: string;
+begin
+  Result := False;
+  AError := '';
+  Desc := S17BuildVucDescriptor(AOpcode, S17_DESC_NODATA, 0, 0, 0);
+  SaveDiagDump(Format('s17_desc_%.2x.bin', [AOpcode]), Desc);
+
+  // Для D0 no-data команд VLO отправляет один нулевой 512-байтовый сектор.
+  SetLength(Zero, 512);
+  FillChar(Zero[0], 512, 0);
+
+  if S17AtaSendDescriptor(Dev, Desc, AtaErr) then
+  begin
+    if not S17AtaVucWriteBody(Dev, Zero, AtaErr) then
+    begin
+      AError := 'ATA: ' + AtaErr;
+      Exit;
+    end;
+    Result := True;
+    Exit;
+  end;
+
+  if S17ScsiVucNoData(Dev, AOpcode, Desc, ScsiErr) then
+  begin
+    Result := True;
+    Exit;
+  end;
+
+  AError := 'ATA: ' + AtaErr + '; SCSI: ' + ScsiErr;
 end;
 
 function S17DlmcEngineeringMode(Dev: TStorageDevice; out AError: string): Boolean;
