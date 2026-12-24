@@ -41,6 +41,10 @@ type
     function ScsiAtaPassThrough16(AProtocol: Byte; const ARegs: TAtaTaskfile;
       const ADataOut: TBytes; ADataInLen: Cardinal; out ADataIn: TBytes;
       out AError: string): Boolean;
+    { Универсальная SCSI pass-through команда с 16-байтовым CDB
+      (IOCTL_SCSI_PASS_THROUGH_DIRECT с буферизованным резервным путём). }
+    function ScsiPassThrough(const ACdb: TBytes; const ADataOut: TBytes;
+      ADataInLen: Cardinal; out ADataIn: TBytes; out AError: string): Boolean;
     function NvmeAdmin(AOpcode: Byte; ANSID, ACDW10, ACDW11, ACDW12, ACDW13, ACDW14,
       ACDW15, ADataInLen: Cardinal; const ADataOut: TBytes; out ADataIn: TBytes;
       out AError: string): Boolean;
@@ -178,6 +182,9 @@ begin
   FInfo := AInfo;
   FHandle := INVALID_HANDLE_VALUE;
   FHasWriteAccess := False;
+  // Диагностика группируется по дню и диску, чтобы дампы одного диска
+  // не перезаписывались при переключении на другой диск.
+  SetDiagDriveContext(Format('disk%d_%s_%s', [AInfo.Index, AInfo.Model, AInfo.Serial]));
 end;
 
 destructor TStorageDevice.Destroy;
@@ -1005,6 +1012,132 @@ begin
   end;
 end;
 
+function TStorageDevice.ScsiPassThrough(const ACdb: TBytes; const ADataOut: TBytes;
+  ADataInLen: Cardinal; out ADataIn: TBytes; out AError: string): Boolean;
+var
+  H: THandle;
+  Base: Pointer;
+  Spt: PScsiPassThroughDirect;
+  SptBuf: PScsiPassThrough;
+  Sense, DataPtr: PByte;
+  MaxLen, DataOff, Total, BufferedDataOff, BufferedSenseOff, BufferedTotal: Integer;
+  Returned, ErrCode: Cardinal;
+  IsWrite, IsRead: Boolean;
+  ScsiStatus: Byte;
+  SenseBytes: TBytes;
+begin
+  Result := False;
+  SetLength(ADataIn, 0);
+  AError := '';
+  if (Length(ACdb) = 0) or (Length(ACdb) > 16) then
+  begin
+    AError := 'SCSI CDB: invalid CDB length';
+    Exit;
+  end;
+  H := EnsureHandle(True, AError);
+  if H = INVALID_HANDLE_VALUE then
+    Exit;
+
+  IsWrite := Length(ADataOut) > 0;
+  IsRead := (not IsWrite) and (ADataInLen > 0);
+  MaxLen := Length(ADataOut);
+  if Integer(ADataInLen) > MaxLen then
+    MaxLen := ADataInLen;
+
+  DataOff := 512;
+  BufferedSenseOff := 64;
+  BufferedDataOff := 96;
+  BufferedTotal := BufferedDataOff + MaxLen + 32;
+  Total := DataOff + MaxLen + 32;
+  if BufferedTotal > Total then
+    Total := BufferedTotal;
+  if Total < 1024 then
+    Total := 1024;
+  Base := VirtualAlloc(nil, Total, MEM_COMMIT or MEM_RESERVE, PAGE_READWRITE);
+  if Base = nil then
+  begin
+    AError := 'SCSI pass-through: VirtualAlloc failed';
+    Exit;
+  end;
+  try
+    ZeroMemory(Base, Total);
+    Spt := PScsiPassThroughDirect(Base);
+    Spt^.Length := SizeOf(TScsiPassThroughDirect);
+    Spt^.CdbLength := Length(ACdb);
+    Spt^.SenseInfoLength := 32;
+    if IsWrite then
+      Spt^.DataIn := SCSI_IOCTL_DATA_OUT
+    else if IsRead then
+      Spt^.DataIn := SCSI_IOCTL_DATA_IN
+    else
+      Spt^.DataIn := SCSI_IOCTL_DATA_UNSPECIFIED;
+    Spt^.DataTransferLength := MaxLen;
+    Spt^.TimeOutValue := 30;
+    Spt^.DataBuffer := PByte(Base) + DataOff;
+    Spt^.SenseInfoOffset := 56;
+    CopyMemory(@Spt^.Cdb[0], @ACdb[0], Length(ACdb));
+    if IsWrite then
+      CopyMemory(PByte(Base) + DataOff, PByte(ADataOut), Length(ADataOut));
+
+    Returned := 0;
+    if DeviceIoControl(H, IOCTL_SCSI_PASS_THROUGH_DIRECT, Base, Total, Base, Total, Returned, nil) then
+    begin
+      ScsiStatus := Spt^.ScsiStatus;
+      Sense := PByte(Base) + 56;
+      DataPtr := PByte(Base) + DataOff;
+    end
+    else
+    begin
+      ErrCode := GetLastError;
+      ZeroMemory(Base, Total);
+      SptBuf := PScsiPassThrough(Base);
+      SptBuf^.Length := SizeOf(TScsiPassThrough);
+      SptBuf^.CdbLength := Length(ACdb);
+      SptBuf^.SenseInfoLength := 32;
+      if IsWrite then
+        SptBuf^.DataIn := SCSI_IOCTL_DATA_OUT
+      else if IsRead then
+        SptBuf^.DataIn := SCSI_IOCTL_DATA_IN
+      else
+        SptBuf^.DataIn := SCSI_IOCTL_DATA_UNSPECIFIED;
+      SptBuf^.DataTransferLength := MaxLen;
+      SptBuf^.TimeOutValue := 30;
+      SptBuf^.DataBufferOffset := BufferedDataOff;
+      SptBuf^.SenseInfoOffset := Cardinal(BufferedSenseOff);
+      CopyMemory(@SptBuf^.Cdb[0], @ACdb[0], Length(ACdb));
+      if IsWrite then
+        CopyMemory(PByte(Base) + BufferedDataOff, PByte(ADataOut), Length(ADataOut));
+      Returned := 0;
+      if not DeviceIoControl(H, IOCTL_SCSI_PASS_THROUGH, Base, BufferedTotal, Base, BufferedTotal, Returned, nil) then
+      begin
+        AError := 'SCSI pass-through: ' + AccessErrorMessage(ErrCode) +
+          '; buffered: ' + AccessErrorMessage(GetLastError);
+        Exit;
+      end;
+      ScsiStatus := SptBuf^.ScsiStatus;
+      Sense := PByte(Base) + SptBuf^.SenseInfoOffset;
+      DataPtr := PByte(Base) + SptBuf^.DataBufferOffset;
+    end;
+
+    if ScsiStatus = 0 then
+    begin
+      if IsRead then
+      begin
+        SetLength(ADataIn, ADataInLen);
+        CopyMemory(PByte(ADataIn), DataPtr, ADataInLen);
+      end;
+      Result := True;
+      Exit;
+    end;
+
+    SetLength(SenseBytes, 18);
+    CopyMemory(PByte(SenseBytes), Sense, 18);
+    AError := Format('SCSI status=0x%.2X, sense=%s',
+      [ScsiStatus, HexBytes(SenseBytes, 18, False)]);
+  finally
+    VirtualFree(Base, 0, MEM_RELEASE);
+  end;
+end;
 function TStorageDevice.NvmeAdmin(AOpcode: Byte; ANSID, ACDW10, ACDW11, ACDW12, ACDW13,
   ACDW14, ACDW15, ADataInLen: Cardinal; const ADataOut: TBytes; out ADataIn: TBytes;
   out AError: string): Boolean;

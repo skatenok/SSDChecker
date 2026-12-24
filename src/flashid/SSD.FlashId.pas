@@ -16,10 +16,12 @@ type
     function DecodeBanks(const ARawBanks: TArray<TBytes>; const AFamily, AController: string;
       ASupported: Boolean; const AMessage: string): TFlashIdResult;
     function ReadNvme(Dev: TStorageDevice; const AForce: string): TFlashIdResult;
-    function ReadSata(Dev: TStorageDevice; const AForce: string): TFlashIdResult;
+    function ReadSata(Dev: TStorageDevice; const AForce: string;
+      AAllowS17Unlock: Boolean): TFlashIdResult;
   public
     constructor Create(ADb: TNandDatabase);
-    function Read(Dev: TStorageDevice; const AForceFamily: string = ''): TFlashIdResult;
+    function Read(Dev: TStorageDevice; const AForceFamily: string = '';
+      AAllowS17Unlock: Boolean = False): TFlashIdResult;
   end;
 
 implementation
@@ -94,7 +96,8 @@ begin
   end;
 end;
 
-function TrySataFamily(Dev: TStorageDevice; const AFamily: string; out R: TSataFlashResult): Boolean;
+function TrySataFamily(Dev: TStorageDevice; const AFamily: string;
+  AAllowS17Unlock: Boolean; out R: TSataFlashResult): Boolean;
 begin
   R := Default(TSataFlashResult);
   if AFamily = 'smi' then
@@ -102,7 +105,7 @@ begin
   else if AFamily = 'maxio' then
     Result := ReadMaxioSataFlashId(Dev, R)
   else if AFamily = 'phison' then
-    Result := ReadPhisonSataFlashId(Dev, R)
+    Result := ReadPhisonSataFlashId(Dev, AAllowS17Unlock, R)
   else if AFamily = 'yeestor' then
     Result := ReadYeestorSataFlashId(Dev, R)
   else if (AFamily = 'rtl') or (AFamily = 'realtek') then
@@ -116,9 +119,10 @@ begin
   end;
 end;
 
-function TFlashIdReader.ReadSata(Dev: TStorageDevice; const AForce: string): TFlashIdResult;
+function TFlashIdReader.ReadSata(Dev: TStorageDevice; const AForce: string;
+  AAllowS17Unlock: Boolean): TFlashIdResult;
 var
-  F, Display: string;
+  F, Display, UName, UMsg: string;
   Candidates: TArray<string>;
   I: Integer;
   R: TSataFlashResult;
@@ -137,8 +141,18 @@ begin
     Exit;
   end;
 
+  // Known unsupported SATA controllers: do not send vendor probes to them.
+  if DetectUnsupportedSataController(Dev.Info.Model, Dev.Info.Firmware,
+    Dev.Info.SizeBytes, UName, UMsg) then
+  begin
+    Result := DecodeBanks(nil, 'marvell', UName, False, UMsg);
+    Exit;
+  end;
+
   if F <> '' then
     Candidates := [F]
+  else if IsPhisonS17Firmware(Dev.Info.Firmware) then
+    Candidates := ['phison']
   else
     Candidates := ['smi', 'maxio', 'phison', 'yeestor', 'rtl', 'sandforce'];
 
@@ -146,7 +160,7 @@ begin
   for I := 0 to High(Candidates) do
   begin
     R := Default(TSataFlashResult);
-    if TrySataFamily(Dev, Candidates[I], R) then
+    if TrySataFamily(Dev, Candidates[I], AAllowS17Unlock, R) then
     begin
       Display := R.ControllerName;
       if Pos(LowerCase(SataFamilyDisplay(R.Family)), LowerCase(Display)) = 0 then
@@ -154,6 +168,19 @@ begin
       Result := DecodeBanks(R.Banks, R.Family, Display, True, '');
       if Length(R.Banks) = 0 then
         Result.Message := 'Flash ID прочитан, но банки NAND не обнаружены';
+      Exit;
+    end;
+    // Controller positively identified but Flash ID is unavailable
+    // (e.g. Phison S11 VUC locked): report controller instead of "not defined".
+    if R.Detected and (R.ControllerName <> '') then
+    begin
+      Display := R.ControllerName;
+      if Pos(LowerCase(SataFamilyDisplay(R.Family)), LowerCase(Display)) = 0 then
+        Display := Format('%s (%s)', [Display, SataFamilyDisplay(R.Family)]);
+      if R.Error = '' then
+        R.Error := 'Flash ID недоступен для этого контроллера';
+      Result := DecodeBanks(nil, R.Family, Display, False, R.Error);
+      Result.NeedsUnlock := R.NeedsUnlock;
       Exit;
     end;
     if Errors <> '' then
@@ -183,12 +210,13 @@ begin
     Result := DecodeBanks(nil, '', '', False, 'SATA Flash ID не прочитан. Попытки: ' + Errors);
 end;
 
-function TFlashIdReader.Read(Dev: TStorageDevice; const AForceFamily: string): TFlashIdResult;
+function TFlashIdReader.Read(Dev: TStorageDevice; const AForceFamily: string;
+  AAllowS17Unlock: Boolean): TFlashIdResult;
 begin
   if Dev.Info.IsNvme then
     Result := ReadNvme(Dev, AForceFamily)
   else
-    Result := ReadSata(Dev, AForceFamily);
+    Result := ReadSata(Dev, AForceFamily, AAllowS17Unlock);
 end;
 
 end.

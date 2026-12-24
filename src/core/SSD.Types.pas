@@ -126,6 +126,7 @@ type
   TFlashIdResult = record
     Attempted: Boolean;
     Supported: Boolean;
+    NeedsUnlock: Boolean;
     ControllerName: string;
     ControllerFamily: string;
     Message: string;

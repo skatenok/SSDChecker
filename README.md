@@ -60,28 +60,30 @@ styles\Windows11_Modern_Dark.vsf
 styles\Windows11_Modern_Light.vsf
 ```
 
-Каталог `diag\` создаётся автоматически при необходимости; в поставку его включать не нужно.
+Диагностические дампы сохраняются в `diag\ГГГГ-ММ-ДД\<диск>\` рядом с exe: отдельно по каждому дню и каждому накопителю (`diskN_модель_серийный_номер`). Файлы одного дня и диска переиспользуются, а каталоги прошлых дней не удаляются и не ротируются.
 
 ## Сборка релиза
 
 ```powershell
-.\tools\make_release.ps1 -Version 1.1.3
+.\tools\make_release.ps1 -Version 1.1.4
 ```
 
-Скрипт собирает проект (`build.ps1`), формирует portable-ZIP `dist\SSDChecker-1.1.3-win64.zip` и, если установлен Inno Setup 6 (`ISCC.exe`), установщик `dist\SSDChecker-Setup-1.1.3.exe` по сценарию `installer\SSDChecker.iss`. Готовые файлы из `dist\` загружаются в GitHub Releases (тег версии, например `v1.1.3`).
+Скрипт собирает проект (`build.ps1`), формирует portable-ZIP `dist\SSDChecker-1.1.4-win64.zip` и, если установлен Inno Setup 6 (`ISCC.exe`), установщик `dist\SSDChecker-Setup-1.1.4.exe` по сценарию `installer\SSDChecker.iss`. Готовые файлы из `dist\` загружаются в GitHub Releases (тег версии, например `v1.1.4`).
 
 ## Ограничения
 
-- Flash ID: NVMe — SMI, Phison, Maxio, Realtek, Marvell, Innogrit, Tenafe; SATA — SMI, Maxio/JMicron, Phison S11, Yeestor, Realtek, SandForce. Проприетарные контроллеры WD/SanDisk и Samsung не поддерживаются; выводится VID/SSVID и список поддерживаемых семейств.
+- Flash ID: NVMe — SMI, Phison, Maxio, Realtek, Marvell, Innogrit, Tenafe; SATA — SMI, Maxio/JMicron, Phison S11, Phison S17, Yeestor, Realtek, SandForce. Проприетарные контроллеры WD/SanDisk и Samsung не поддерживаются; выводится VID/SSVID и список поддерживаемых семейств.
+- Phison S17 (прошивки `SH...`): обычное сканирование и полная диагностика работают только в режиме чтения и не разблокируют контроллер — выводится сообщение о заблокированном состоянии. Разблокировка для чтения Flash ID выполняется только по кнопке «Читать Flash ID» после двух отдельных подтверждений пользователя; при этом отправляются служебные ATA/VUC-команды (engineering mode, C4/C5/C6), изменяющие состояние контроллера.
 - Secure Erase реализован только для NVMe (Format NVM) с двойным подтверждением; SATA Secure Erase/Sanitize не реализован.
 - Vendor-specific команды Flash ID выполняются на свой риск; на отдельных прошивках возможны отказы или особенности поведения.
-- Диагностические дампы команд сохраняются в `diag\` рядом с exe.
+- Диагностические дампы команд сохраняются по дням и накопителям: `diag\ГГГГ-ММ-ДД\<диск>\` рядом с exe; старые дни не удаляются.
 
 ## Благодарности и источники
 
 - Последовательности вендорских команд и часть таблиц расшифровки NAND исследованы по утилитам **VLO** (<http://vlo.name:3000/ssdtool/>), в частности `sf_info`, `sf_flash_id`, `smi_flash_id_ata`.
 - Таблицы декодирования NAND и часть протоколов портированы из открытого проекта **ssd-flash-id** (MIT, <https://github.com/pseudolabel/ssd-flash-id>), основанного на исследованиях VLO.
 - VUC-команды Phison S11 и часть system info — из проекта **psychite** (MIT, <https://github.com/trulycrisp/psychite>).
+- Протокол разблокировки и таблицы ключей Phison S17 исследованы по утилите **VLO** `phison_nvme_flash_id4p.dll`; бинарные файлы VLO в поставку не входят и не распространяются.
 - Спецификации NVMe и ATA/SAT.
 
 ## Дисклеймер

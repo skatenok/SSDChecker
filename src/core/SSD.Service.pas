@@ -288,6 +288,9 @@ begin
           BankDesc := BankDesc + ' и др.';
       AddKv(Result, 'NAND Flash', Format('%d банк(ов): %s', [Length(S.Flash.Banks), BankDesc]));
     end
+    else if (S.Flash.ControllerName <> '') and
+      ((Pos('не поддерживается', LowerCase(S.Flash.Message)) > 0) or S.Flash.NeedsUnlock) then
+      AddKv(Result, 'NAND Flash', S.Flash.Message)
     else
       AddKv(Result, 'NAND Flash', 'Не определён: ' + S.Flash.Message);
   end;

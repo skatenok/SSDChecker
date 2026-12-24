@@ -15,7 +15,7 @@ uses
   SSD.Benchmark,
   SSD.Service,
   SSD.Report,
-  SSD.Crypto.Aes, SSD.FlashId.Sata;
+  SSD.Crypto.Aes, SSD.PhisonS17, SSD.FlashId.Sata;
 
 var
   Passed, Failed: Integer;
@@ -377,6 +377,190 @@ begin
   end;
 end;
 
+procedure TestUnsupportedSata;
+var
+  Name, Msg, Found: string;
+  S: TDriveSnapshot;
+  Info: TDriveInfo;
+  Kv: TKeyValueArray;
+  I: Integer;
+begin
+  WriteLn('Unsupported SATA controllers');
+  Check(DetectUnsupportedSataController('SanDisk Ultra II 240GB', 'X41200RL',
+    Int64(240) * 1024 * 1024 * 1024, Name, Msg), 'SanDisk Ultra II 240GB detected');
+  Check(Pos('88SS9190', Name) > 0, 'SanDisk Ultra II 240GB controller: ' + Name);
+  Check(Pos('не поддерживается', Msg) > 0, 'unsupported message: ' + Msg);
+  Check(DetectUnsupportedSataController('SanDisk Ultra II 480GB', 'X41200RL',
+    Int64(480) * 1024 * 1024 * 1024, Name, Msg) and (Pos('88SS9189', Name) > 0),
+    'SanDisk Ultra II 480GB controller: ' + Name);
+  Check(not DetectUnsupportedSataController('Crucial BX500', 'M6CR060',
+    Int64(480) * 1024 * 1024 * 1024, Name, Msg), 'supported Crucial BX500 not classified unsupported');
+  Check(not DetectUnsupportedSataController('MSI S270 480GB', 'SHFME0.0',
+    Int64(480) * 1024 * 1024 * 1024, Name, Msg), 'MSI S270 firmware SH... is not unsupported');
+  Check(IsPhisonS17Firmware('SHFME0.0'), 'firmware SH... detected as Phison S17');
+  Check(not IsPhisonS17Firmware('SBFM61.5'), 'S11 firmware SBFM not classified as S17');
+
+  Info := Default(TDriveInfo);
+  Info.Model := 'SanDisk Ultra II 240GB';
+  S := TDriveSnapshot.Create(Info);
+  try
+    S.Flash.Attempted := True;
+    S.Flash.Supported := False;
+    S.Flash.ControllerName := 'Marvell 88SS9190 (SanDisk Ultra II, custom firmware)';
+    S.Flash.Message := 'Flash ID не поддерживается: проприетарный контроллер Marvell/SanDisk.';
+    Kv := BuildOverviewKV(S);
+    Found := '';
+    for I := 0 to High(Kv) do
+      if Kv[I].Key = 'NAND Flash' then
+        Found := Kv[I].Value;
+    Check((Found = S.Flash.Message) and (Pos('Не определён', Found) = 0),
+      'unsupported NAND Flash overview: ' + Found);
+  finally
+    S.Free;
+  end;
+end;
+
+procedure TestS17Protocol;
+var
+  Data, Challenge, Resp, Key, Iv, Plain, Cipher, SessionKey: TBytes;
+  Desc, DescCopy: TBytes;
+  I: Integer;
+  Ok: Boolean;
+  Crc: Word;
+  Code, SubCode: Byte;
+
+  function HexBytes(const S: string): TBytes;
+  var
+    J: Integer;
+    function Nib(C: Char): Byte;
+    begin
+      if C in ['0'..'9'] then Result := Ord(C) - Ord('0')
+      else if C in ['A'..'F'] then Result := Ord(C) - Ord('A') + 10
+      else Result := Ord(C) - Ord('a') + 10;
+    end;
+  begin
+    SetLength(Result, Length(S) div 2);
+    for J := 0 to High(Result) do
+      Result[J] := (Nib(S[J * 2 + 1]) shl 4) or Nib(S[J * 2 + 2]);
+  end;
+
+  function BytesToHex(const B: TBytes; AStart, ACount: Integer): string;
+  var
+    J: Integer;
+  begin
+    Result := '';
+    for J := AStart to AStart + ACount - 1 do
+      Result := Result + IntToHex(B[J], 2);
+  end;
+
+begin
+  WriteLn('Phison S17 protocol');
+  // CRC16-CCITT, полином 0x1021, начальное значение 0, без финального XOR.
+  Data := HexBytes('313233343536373839');
+  Check(S17Crc16(Data, 0, Length(Data)) = $31C3, 'S17 CRC16-CCITT vector');
+
+  // Дескриптор VUC: тип D2, длина 512, опкод 0x90, дополнительное поле 1.
+  Desc := S17BuildVucDescriptor(S17_OP_FLASHINFO, S17_DESC_READ, 512, 1, 0);
+  Check((Length(Desc) = 64) and (Desc[0] = $D2) and (Desc[$28] = $80) and
+    (Desc[$30] = $90) and (Desc[$34] = 1), 'S17 VUC descriptor layout');
+  DescCopy := Copy(Desc, 0, 64);
+  DescCopy[$3E] := 0;
+  DescCopy[$3F] := 0;
+  Crc := S17Crc16(DescCopy, 0, 64);
+  Check((Desc[$3E] = Byte(Crc shr 8)) and (Desc[$3F] = Byte(Crc and $FF)),
+    'S17 VUC descriptor CRC16 placement');
+
+  // Статус VUC: code=((st[15]&1)<<7)|(st[14]>>1), sub=(st[15]>>1)&7.
+  Data := nil;
+  SetLength(Data, 16);
+  FillChar(Data[0], 16, 0);
+  Data[14] := $16; // code 0x0B = 0x16 >> 1
+  Data[15] := $02; // sub = (0x02 >> 1) & 7 = 1
+  Ok := S17ParseVucStatus(Data, Code, SubCode);
+  Check(Ok and (Code = $0B) and (SubCode = 1) and S17IsAcceptedStatus(Code, SubCode),
+    'S17 VUC accepted status 0x0B/1');
+  Data[14] := 0;
+  Data[15] := $00;
+  Ok := S17ParseVucStatus(Data, Code, SubCode);
+  Check(Ok and (Code = 0) and (SubCode = 0) and S17IsAcceptedStatus(Code, SubCode),
+    'S17 VUC accepted status 0/0');
+  Data[14] := $20; // code 0x10
+  Data[15] := $00; // sub 0
+  Ok := S17ParseVucStatus(Data, Code, SubCode);
+  Check(Ok and (Code = $10) and (SubCode = 0) and (not S17IsAcceptedStatus(Code, SubCode)),
+    'S17 VUC rejected status 0x10/0');
+
+  // NIST FIPS-197 AES-256: один блок, IV = 0.
+  Key := HexBytes('000102030405060708090A0B0C0D0E0F101112131415161718191A1B1C1D1E1F');
+  Iv := HexBytes('00000000000000000000000000000000');
+  Plain := HexBytes('00112233445566778899AABBCCDDEEFF');
+  Cipher := Aes256CbcEncrypt(Key, Iv, Plain);
+  Check(BytesToHex(Cipher, 0, 16) = '8EA2B7CA516745BFEAFC49904B496089',
+    'AES-256 CBC FIPS-197 block vector');
+
+  // Вектор из VLO oracle: первые 512 байт challenge, вторая половина нулевая,
+  // корректный CRC challenge = 0xF3732BFC (little-endian FC 2B 73 F3).
+  Challenge := HexBytes(
+    '112E4B6884A3BEDDFB1431526E89A4C7E5FA1F3C50778AA9CFE005263A5D7093' +
+    'B9C6E3002C4B567593BCD9FA06214C6F8D92B7D4F81F22416788ADCED2F5183B' +
+    '417E9BB8D4F3EE0D2B446182BED9F417352A4F6C80A7DAF91F3055766A8DA0C3' +
+    'E91633507C9B86A5C3EC092A56719CBFDDC2E704284F7291B7D8FD1E0225486B' +
+    'B18EEBC824031E7D5BB491F2CE290467455ABF9CF0D72A096F40A5869AFDD033' +
+    '196643A08CEBF6D5331C795AA681ECCF2D32177458BF82E1C7280D6E7255B89B' +
+    'E1DE3B1874534EAD8BE4C1221E7954B7958AEFCC20077A59BF90F5D6CA2D0063' +
+    '49B693F0DC3B2605634CA98AF6D13C1F7D6247A488EFD23117785DBEA285E8CB' +
+    '516E0B28C4E3FE9DBB5471122EC9E487A5BA5F7C1037CAE98FA045667A1D30D3' +
+    'F986A3406C0B1635D3FC99BA46610C2FCDD2F794B85F620127C8ED8E92B5587B' +
+    '013EDBF894B3AE4D6B0421C2FE99B457756A0F2CC0E79AB95F7015362ACDE083' +
+    'A95673103CDBC6E583AC496A1631DCFF9D82A744680F32D1F798BD5E4265082B' +
+    'F1CEAB8864435E3D1BF4D1B28E694427051AFFDCB0976A492F00E5C6DABD9073' +
+    '592603E0CCABB695735C391AE6C1AC8F6D72573418FFC2A187684D2E3215F8DB' +
+    'A19E7B5834130EEDCBA481625E3914F7D5CAAF8C60473A19FFD0B5968A6D4023' +
+    '09F6D3B09C7B6645230CE9CAB6917C5F3D2207E4C8AF927157381DFEE2C5A88B');
+  SetLength(Challenge, 1024); // остальные байты нулевые
+  Challenge[1020] := $FC;
+  Challenge[1021] := $2B;
+  Challenge[1022] := $73;
+  Challenge[1023] := $F3;
+  Ok := S17BuildUnlockResponse(Challenge, 1, Resp, SessionKey);
+  Check(Ok and (Length(Resp) = 512), 'S17 key1 unlock response generated');
+  Check(Ok and (Length(SessionKey) = 32), 'S17 session key generated');
+  Desc := S17BuildVucDescriptor(S17_OP_FLASHINFO, S17_DESC_READ, 512, 1, 0);
+  DescCopy := S17TransformVucDescriptor(Desc, SessionKey);
+  Check((DescCopy[0] = $E2) and (DescCopy[$30] <> Desc[$30]),
+    'S17 VUC descriptor is AES-obfuscated with session key');
+  Desc := S17BuildVucDescriptor(S17_OP_SYSINFO, S17_DESC_READ, 4096, 0, 0);
+  DescCopy := S17TransformVucDescriptor(Desc, SessionKey);
+  Check((DescCopy[0] = $D2) and (DescCopy[$30] = $80) and (DescCopy[$3E] = Desc[$3E]),
+    'S17 exempt VUC descriptor stays unchanged');
+  Check(Ok and (BytesToHex(Resp, 0, 32) =
+    '923CDB7DF5E008A6A60F8ABE01F31386C7A234E015BD02B9B5A44F046F51D43A'),
+    'S17 unlock response AES-256-CBC matches VLO oracle');
+  Check(Ok and (BytesToHex(Resp, 256, 16) = '941B066C81DBA79F5B9DCC31ADA02D1C'),
+    'S17 unlock response middle RSA part matches VLO oracle');
+  Check(Ok and (BytesToHex(Resp, 508, 4) = '3FE546AB'),
+    'S17 unlock response CRC32 matches VLO oracle');
+  Challenge[1023] := 0;
+  Check(not S17BuildUnlockResponse(Challenge, 1, Resp, SessionKey),
+    'S17 invalid challenge CRC rejected');
+end;
+
+procedure TestDiagLayout;
+var
+  D1, D2, DateStr: string;
+begin
+  WriteLn('Diagnostics layout');
+  DateStr := FormatDateTime('yyyy-mm-dd', Now);
+  SetDiagDriveContext('disk1_Model A_SN:1');
+  D1 := DiagDirectory;
+  Check(Pos('\diag\' + DateStr + '\disk1_Model_A_SN1', D1) > 0,
+    'diag path includes day and sanitized drive: ' + D1);
+  SetDiagDriveContext('disk2_Model B_SN2');
+  D2 := DiagDirectory;
+  Check((D1 <> D2) and (Pos('\diag\' + DateStr + '\disk2_Model_B_SN2', D2) > 0),
+    'different drives use separate diag directories: ' + D2);
+end;
+
 procedure TestSandforceUnlock;
 var
   Key: TBytes;
@@ -481,6 +665,9 @@ begin
   TestAtaIdentify;
   TestBenchmarkFile;
   TestReport;
+  TestUnsupportedSata;
+  TestS17Protocol;
+  TestDiagLayout;
   TestSandforceUnlock;
   WriteLn;
   WriteLn(Format('Result: %d passed, %d failed', [Passed, Failed]));

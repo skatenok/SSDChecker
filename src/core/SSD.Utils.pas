@@ -20,6 +20,10 @@ procedure SaveTextUtf8(const AFileName, AText: string);
 function FindDataFile(const AName: string): string;
 function BytesToUInt64Le(const AData: TBytes; AOffset: Integer): UInt64;
 function UtcNowIso: string;
+procedure SetDiagDriveContext(const AContext: string);
+{ Возвращает каталог диагностики текущего диска: diag\ГГГГ-ММ-ДД\<диск>.
+  Старые каталоги за прошлые дни не удаляются. }
+function DiagDirectory: string;
 procedure SaveDiagDump(const AName: string; const AData: TBytes);
 procedure SaveDiagText(const AName, AText: string);
 
@@ -213,12 +217,56 @@ begin
   Result := '';
 end;
 
+var
+  GDiagDriveContext: string = '';
+
+procedure SetDiagDriveContext(const AContext: string);
+begin
+  GDiagDriveContext := AContext;
+end;
+
+function SanitizeDiagComponent(const S: string): string;
+var
+  I: Integer;
+  C: Char;
+begin
+  Result := '';
+  for I := 1 to Length(S) do
+  begin
+    C := S[I];
+    if C in ['\', '/', ':', '*', '?', '"', '<', '>', '|'] then
+      Continue;
+    if C = ' ' then
+      Result := Result + '_'
+    else if Ord(C) >= 32 then
+      Result := Result + C;
+  end;
+  Result := Trim(Result);
+  while (Length(Result) > 0) and (Result[Length(Result)] = '.') do
+    Delete(Result, Length(Result), 1);
+  if Length(Result) > 100 then
+    Result := Copy(Result, 1, 100);
+  if Result = '' then
+    Result := 'disk';
+end;
+
+function DiagDirectory: string;
+var
+  Scope: string;
+begin
+  Scope := GDiagDriveContext;
+  if Scope = '' then
+    Scope := 'unknown';
+  Result := IncludeTrailingPathDelimiter(ExtractFilePath(ParamStr(0))) + 'diag\' +
+    FormatDateTime('yyyy-mm-dd', Now) + '\' + SanitizeDiagComponent(Scope);
+end;
+
 procedure SaveDiagDump(const AName: string; const AData: TBytes);
 var
   DiagDir, FileName: string;
 begin
   try
-    DiagDir := IncludeTrailingPathDelimiter(ExtractFilePath(ParamStr(0))) + 'diag';
+    DiagDir := DiagDirectory;
     if not TDirectory.Exists(DiagDir) then
       TDirectory.CreateDirectory(DiagDir);
     FileName := IncludeTrailingPathDelimiter(DiagDir) + AName;
@@ -233,7 +281,7 @@ var
   DiagDir, FileName: string;
 begin
   try
-    DiagDir := IncludeTrailingPathDelimiter(ExtractFilePath(ParamStr(0))) + 'diag';
+    DiagDir := DiagDirectory;
     if not TDirectory.Exists(DiagDir) then
       TDirectory.CreateDirectory(DiagDir);
     FileName := IncludeTrailingPathDelimiter(DiagDir) + AName;

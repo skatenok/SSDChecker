@@ -18,13 +18,19 @@ type
   TSataFlashResult = record
     Family: string;
     ControllerName: string;
+    Detected: Boolean;
+    NeedsUnlock: Boolean;
     Banks: TArray<TBytes>;
     Error: string;
   end;
 
+function IsPhisonS17Firmware(const AFirmware: string): Boolean;
+function DetectUnsupportedSataController(const AModel, AFirmware: string;
+  ASizeBytes: Int64; out AName, AMessage: string): Boolean;
 function ReadSmiSataFlashId(Dev: TStorageDevice; out ARes: TSataFlashResult): Boolean;
 function ReadMaxioSataFlashId(Dev: TStorageDevice; out ARes: TSataFlashResult): Boolean;
-function ReadPhisonSataFlashId(Dev: TStorageDevice; out ARes: TSataFlashResult): Boolean;
+function ReadPhisonSataFlashId(Dev: TStorageDevice; AAllowS17Unlock: Boolean;
+  out ARes: TSataFlashResult): Boolean;
 function ReadYeestorSataFlashId(Dev: TStorageDevice; out ARes: TSataFlashResult): Boolean;
 function ReadRealtekSataFlashId(Dev: TStorageDevice; out ARes: TSataFlashResult): Boolean;
 function ReadSandforceSataFlashId(Dev: TStorageDevice; out ARes: TSataFlashResult): Boolean;
@@ -36,7 +42,50 @@ function SataFamilyDisplay(const AFamily: string): string;
 implementation
 
 uses
-  System.IOUtils, System.StrUtils, SSD.FlashId.Common, SSD.Utils, SSD.WinApi, SSD.Crypto.Aes;
+  System.IOUtils, System.StrUtils, SSD.FlashId.Common, SSD.Utils, SSD.WinApi,
+  SSD.Crypto.Aes, SSD.PhisonS17, SSD.S17Keys;
+
+function IsPhisonS17Firmware(const AFirmware: string): Boolean;
+var
+  Fw: string;
+begin
+  Fw := UpperCase(Trim(AFirmware));
+  Result := (Length(Fw) >= 2) and (Copy(Fw, 1, 2) = 'SH');
+end;
+
+function DetectUnsupportedSataController(const AModel, AFirmware: string;
+  ASizeBytes: Int64; out AName, AMessage: string): Boolean;
+var
+  M: string;
+begin
+  Result := False;
+  AName := '';
+  AMessage := '';
+  M := UpperCase(Trim(AModel));
+  // Phison PS3117 (S17) обрабатывается в ReadPhisonS17FlashId и здесь
+  // не относится к неподдерживаемым контроллерам.
+  // SanDisk Ultra II (Marvell 88SS9190 / 88SS9189 с фирменной прошивкой SanDisk).
+  // Flash ID не доступен через публичный протокол только для чтения.
+  if Pos('SANDISK ULTRA II', M) = 1 then
+  begin
+    if ASizeBytes <= Int64(256) * 1024 * 1024 * 1024 then
+      AName := 'Marvell 88SS9190 (SanDisk Ultra II, custom firmware)'
+    else
+      AName := 'Marvell 88SS9189 (SanDisk Ultra II, custom firmware)';
+    AMessage := 'Flash ID не поддерживается: проприетарный контроллер Marvell/SanDisk (' + AName + ').';
+    Result := True;
+  end;
+end;
+
+function LooksLikeSmiModel(const AModel: string): Boolean;
+var
+  M: string;
+begin
+  M := UpperCase(Trim(AModel));
+  Result := (Pos('BX500', M) > 0) or (Pos('ADATA SU', M) > 0) or
+    (Pos('SU650', M) > 0) or (Pos('SU630', M) > 0) or
+    (Pos('SU800', M) > 0) or (Pos('SU700', M) > 0);
+end;
 
 function SataFamilyDisplay(const AFamily: string): string;
 begin
@@ -83,6 +132,9 @@ var
   Attempt, ReadAttempt: Integer;
   Details, MagicDetails, AttemptLog: string;
   LL: Word;
+  SmiHint: string;
+  SmiPotential: Boolean;
+  MagicPre: TBytes;
 
   function DetectControllerHint(const Buf: TBytes): string;
   var
@@ -131,9 +183,10 @@ begin
   // issuing the vendor SMART/FID commands; on SM2259XT2 the FID page is only
   // returned after this priming.
   // VLO first reads LBA 0x55AA once before the 5-step magic sequence.
+  MagicPre := nil;
   if Dev.AtaPassThrough(MakeAtaTaskfile($20, 0, 1, $AA, $55, 0, $E0),
     nil, 512, Magic, Err) then
-    SaveDiagDump('smi_magic_pre.bin', Magic);
+    MagicPre := Copy(Magic, 0, Length(Magic));
 
   MagicOk := False;
   SetLength(Magic, 0);
@@ -149,8 +202,15 @@ begin
       Break;
     end;
   end;
-  if Length(Magic) > 0 then
-    SaveDiagDump('smi_magic.bin', Magic);
+  SmiHint := DetectControllerHint(Magic);
+  SmiPotential := (SmiHint <> '') or LooksLikeSmiModel(Dev.Info.Model);
+  if SmiPotential then
+  begin
+    if Length(MagicPre) > 0 then
+      SaveDiagDump('smi_magic_pre.bin', MagicPre);
+    if Length(Magic) > 0 then
+      SaveDiagDump('smi_magic.bin', Magic);
+  end;
   if Debug then
     MagicDetails := Format(' [magic=%s:%s]',
       [BoolToStr(MagicOk, True), HexBytes(Magic, 16, False)]);
@@ -164,7 +224,9 @@ begin
   // Data-out is tried through several transports because buffered
   // IOCTL_ATA_PASS_THROUGH may silently drop WRITE SECTORS on some drivers,
   // while IOCTL_SCSI_PASS_THROUGH_DIRECT is rejected by some USB/filter drivers.
-  if MagicOk then
+  // Никогда не отправляем WRITE SECTORS для SMI mailbox неопознанному диску:
+  // на не-SMI контроллере это перезаписало бы обычный сектор диска.
+  if MagicOk and SmiPotential then
   begin
     SetLength(Mail, 512);
     FillChar(PByte(Mail)^, 512, 0);
@@ -219,7 +281,7 @@ begin
         begin
           SetLength(ARes.Banks, 1);
           ARes.Banks[0] := Bank;
-          ARes.ControllerName := DetectControllerHint(Magic) + ' (vendor mailbox)';
+          ARes.ControllerName := SmiHint + ' (vendor mailbox)';
           if ARes.ControllerName = ' (vendor mailbox)' then
             ARes.ControllerName := 'SM2258/2259/XT2 (vendor mailbox)';
           Exit(True);
@@ -1012,9 +1074,22 @@ function PhisonSetApKey(Dev: TStorageDevice; out AError: string): Boolean;
 var
   TF: TAtaTaskfile;
   Dummy: TBytes;
+  ErrAta, ErrScsi: string;
 begin
   TF := MakeAtaTaskfile($E0, 0, $6F, $FE, $EF, $FA, 0);
-  Result := Dev.ScsiAtaPassThrough16(SAT_PROTO_NON_DATA, TF, nil, 0, Dummy, AError);
+  ErrAta := '';
+  ErrScsi := '';
+  Result := Dev.AtaPassThrough(TF, nil, 0, Dummy, ErrAta);
+  if Result then
+  begin
+    AError := '';
+    Exit;
+  end;
+  Result := Dev.ScsiAtaPassThrough16(SAT_PROTO_NON_DATA, TF, nil, 0, Dummy, ErrScsi);
+  if Result then
+    AError := ''
+  else
+    AError := 'ATA: ' + ErrAta + '; SCSI: ' + ErrScsi;
 end;
 
 function PhisonVucRead(Dev: TStorageDevice; AFeature: Byte; ADataLen, ALba: Cardinal;
@@ -1022,17 +1097,41 @@ function PhisonVucRead(Dev: TStorageDevice; AFeature: Byte; ADataLen, ALba: Card
 var
   TF: TAtaTaskfile;
   Blocks: Byte;
+  ErrAta, ErrScsi, ErrKey: string;
 begin
   Result := False;
   SetLength(AData, 0);
-  if not PhisonSetApKey(Dev, AError) then
-    Exit;
+  ErrAta := '';
+  ErrScsi := '';
+  ErrKey := '';
   Blocks := Byte((ADataLen + 511) div 512);
   if Blocks = 0 then
     Blocks := 1;
   TF := MakeAtaTaskfile($21, AFeature, Blocks, Byte(ALba and $FF), Byte((ALba shr 8) and $FF),
     Byte((ALba shr 16) and $FF), 0);
-  Result := Dev.ScsiAtaPassThrough16(SAT_PROTO_PIO_IN, TF, nil, ADataLen, AData, AError);
+
+  // Основной транспорт: IOCTL_ATA_PASS_THROUGH. На многих Windows SATA-драйверах
+  // SCSI pass-through отклоняется с ERROR_INVALID_FUNCTION (1), тогда как обычный
+  // ATA pass-through работает, в том числе для VUC Phison S11.
+  if PhisonSetApKey(Dev, ErrKey) and Dev.AtaPassThrough(TF, nil, ADataLen, AData, ErrAta) then
+  begin
+    AError := '';
+    Result := True;
+    Exit;
+  end;
+
+  // Резервный путь: SCSI ATA PASS-THROUGH(16) с повторной установкой AP-ключа.
+  if PhisonSetApKey(Dev, ErrKey) and
+    Dev.ScsiAtaPassThrough16(SAT_PROTO_PIO_IN, TF, nil, ADataLen, AData, ErrScsi) then
+  begin
+    AError := '';
+    Result := True;
+    Exit;
+  end;
+
+  AError := 'ATA: ' + ErrAta + '; SCSI: ' + ErrScsi;
+  if ErrKey <> '' then
+    AError := AError + '; AP-key: ' + ErrKey;
 end;
 
 function ParseS11SysInfo(const AData: TBytes): TS11SysInfo;
@@ -1065,17 +1164,456 @@ begin
   AInfo := Default(TS11SysInfo);
   AError := '';
   if not PhisonVucRead(Dev, $13, 512, 0, Data, AError) then
+  begin
+    SaveDiagText('phison_s11.log', 'VUC System Info read failed: ' + AError + sLineBreak);
     Exit(False);
+  end;
+  SaveDiagDump('phison_s11_sysinfo.bin', Data);
   AInfo := ParseS11SysInfo(Data);
   if not AInfo.Valid then
   begin
-    AError := 'VUC System Info не похож на Phison S11';
+    AError := Format('VUC System Info не похож на Phison S11 (CE=%d, channels=%d, sram_raw=%d)',
+      [AInfo.CeCount, AInfo.ChannelCount, Data[3]]);
+    SaveDiagText('phison_s11.log', 'VUC System Info invalid: ' + AError + sLineBreak);
     Exit(False);
   end;
   Result := True;
 end;
 
-function ReadPhisonSataFlashId(Dev: TStorageDevice; out ARes: TSataFlashResult): Boolean;
+// ===========================================================================
+// Phison PS3117 (S17): VUC Flash ID с явной поддержкой разблокировки ATA/VUC
+// ===========================================================================
+function S17MakeSecurityCdb(AOpcode: Byte; ASpCode: Word; ALength: Cardinal): TBytes;
+begin
+  SetLength(Result, 16);
+  FillChar(Result[0], 16, 0);
+  Result[0] := AOpcode;
+  Result[1] := $FE;
+  Result[2] := Byte(ASpCode shr 8);
+  Result[3] := Byte(ASpCode and $FF);
+  Result[6] := Byte((ALength shr 24) and $FF);
+  Result[7] := Byte((ALength shr 16) and $FF);
+  Result[8] := Byte((ALength shr 8) and $FF);
+  Result[9] := Byte(ALength and $FF);
+end;
+
+function S17SendDescriptor(Dev: TStorageDevice; const ADescriptor: TBytes;
+  out AError: string): Boolean;
+var
+  Cdb, Dummy: TBytes;
+  Err: string;
+begin
+  Result := False;
+  AError := '';
+  if Length(ADescriptor) <> S17_DESC_SIZE then
+  begin
+    AError := 'S17 descriptor has invalid size';
+    Exit;
+  end;
+  Cdb := S17MakeSecurityCdb($B5, $00C0, 64);
+  if not Dev.ScsiPassThrough(Cdb, ADescriptor, 0, Dummy, Err) then
+  begin
+    AError := 'VUC descriptor send: ' + Err;
+    Exit;
+  end;
+  Result := True;
+end;
+
+function S17ReadVucStatus(Dev: TStorageDevice; out AError: string): Boolean;
+var
+  Cdb, Status: TBytes;
+  Err: string;
+  Code, SubCode: Byte;
+begin
+  Result := False;
+  AError := '';
+  Cdb := S17MakeSecurityCdb($A2, $00C3, 16);
+  if not Dev.ScsiPassThrough(Cdb, nil, 16, Status, Err) then
+  begin
+    AError := 'VUC status read: ' + Err;
+    Exit;
+  end;
+  if not S17ParseVucStatus(Status, Code, SubCode) then
+  begin
+    AError := 'VUC status reply is too short';
+    Exit;
+  end;
+  if not S17IsAcceptedStatus(Code, SubCode) then
+  begin
+    AError := Format('VUC status rejected: code=0x%.2X sub=%d', [Code, SubCode]);
+    Exit;
+  end;
+  Result := True;
+end;
+
+function S17VucRead(Dev: TStorageDevice; AOpcode: Byte; AByteLen: Cardinal;
+  AExtra34: Cardinal; const ASessionKey: TBytes; out AData: TBytes;
+  out AError: string): Boolean;
+var
+  Desc, Cdb: TBytes;
+  Err: string;
+begin
+  Result := False;
+  SetLength(AData, 0);
+  AError := '';
+  Desc := S17BuildVucDescriptor(AOpcode, S17_DESC_READ, AByteLen, AExtra34, 0);
+  if Length(ASessionKey) = 32 then
+    Desc := S17TransformVucDescriptor(Desc, ASessionKey);
+  SaveDiagDump(Format('s17_desc_%.2x.bin', [AOpcode]), Desc);
+  if not S17SendDescriptor(Dev, Desc, Err) then
+  begin
+    AError := Err;
+    Exit;
+  end;
+  Cdb := S17MakeSecurityCdb($A2, $00C2, AByteLen);
+  if not Dev.ScsiPassThrough(Cdb, nil, AByteLen, AData, Err) then
+  begin
+    AError := Format('VUC 0x%.2X data read: %s', [AOpcode, Err]);
+    Exit;
+  end;
+  if not S17ReadVucStatus(Dev, Err) then
+  begin
+    AError := Format('VUC 0x%.2X: %s', [AOpcode, Err]);
+    Exit;
+  end;
+  if Length(AData) <> Integer(AByteLen) then
+  begin
+    AError := Format('VUC 0x%.2X: short reply (%d of %d bytes)',
+      [AOpcode, Length(AData), AByteLen]);
+    Exit;
+  end;
+  Result := True;
+end;
+
+function S17VucWrite(Dev: TStorageDevice; AOpcode: Byte; const AData: TBytes;
+  out AError: string): Boolean;
+var
+  Desc, Cdb, Dummy: TBytes;
+  Err: string;
+begin
+  Result := False;
+  AError := '';
+  Desc := S17BuildVucDescriptor(AOpcode, S17_DESC_WRITE, Length(AData), 0, 0);
+  if not S17SendDescriptor(Dev, Desc, Err) then
+  begin
+    AError := Err;
+    Exit;
+  end;
+  Cdb := S17MakeSecurityCdb($B5, $00C1, Length(AData));
+  if not Dev.ScsiPassThrough(Cdb, AData, 0, Dummy, Err) then
+  begin
+    AError := Format('VUC 0x%.2X data write: %s', [AOpcode, Err]);
+    Exit;
+  end;
+  if not S17ReadVucStatus(Dev, Err) then
+  begin
+    AError := Format('VUC 0x%.2X: %s', [AOpcode, Err]);
+    Exit;
+  end;
+  Result := True;
+end;
+
+function S17VucNoData(Dev: TStorageDevice; AOpcode: Byte; out AError: string): Boolean;
+var
+  Desc, Cdb, Zero, Dummy: TBytes;
+  Err: string;
+begin
+  Result := False;
+  AError := '';
+  Desc := S17BuildVucDescriptor(AOpcode, S17_DESC_NODATA, 0, 0, 0);
+  if not S17SendDescriptor(Dev, Desc, Err) then
+  begin
+    AError := Err;
+    Exit;
+  end;
+  // Для D0 no-data команд VLO отправляет один нулевой 512-байтовый сектор.
+  SetLength(Zero, 512);
+  FillChar(Zero[0], 512, 0);
+  Cdb := S17MakeSecurityCdb($B5, $00C1, 512);
+  if not Dev.ScsiPassThrough(Cdb, Zero, 0, Dummy, Err) then
+  begin
+    AError := Format('VUC 0x%.2X zero sector write: %s', [AOpcode, Err]);
+    Exit;
+  end;
+  if not S17ReadVucStatus(Dev, Err) then
+  begin
+    AError := Format('VUC 0x%.2X: %s', [AOpcode, Err]);
+    Exit;
+  end;
+  Result := True;
+end;
+
+function S17DlmcEngineeringMode(Dev: TStorageDevice; out AError: string): Boolean;
+var
+  TF: TAtaTaskfile;
+  Payload, Dummy: TBytes;
+  Err: string;
+begin
+  AError := '';
+  Payload := S17GetDlmcPayload;
+  if Length(Payload) <> 512 then
+  begin
+    AError := 'invalid DLMC payload';
+    Exit(False);
+  end;
+  TF := MakeAtaTaskfile($92, 3, 1, 0, 0, 0, $A0);
+  if not Dev.AtaPassThrough(TF, Payload, 0, Dummy, Err) then
+  begin
+    AError := 'ATA 0x92 (DLMC engineering mode): ' + Err;
+    Exit(False);
+  end;
+  Result := True;
+end;
+
+function ReadPhisonS17FlashId(Dev: TStorageDevice; AAllowUnlock: Boolean;
+  out ARes: TSataFlashResult): Boolean;
+var
+  Err, Log: string;
+  Data, Infoblock, FlashInfo, Challenge, Response, Bank, SessionKey: TBytes;
+  HandshakeStatus: TBytes;
+  SecurityLevel, VucMode: Byte;
+  KeyId: Integer;
+  I, Offset, BankCount: Integer;
+  ReadOnlyRaw: Boolean;
+
+  procedure AddLog(const S: string);
+  begin
+    Log := Log + FormatDateTime('hh:nn:ss', Now) + ' ' + S + sLineBreak;
+  end;
+
+  function ReadSysInfo(const ATag: string; out AInfo: TBytes;
+    out AReadErr: string): Boolean;
+  begin
+    Result := S17VucRead(Dev, S17_OP_SYSINFO, 4096, 0, nil, AInfo, AReadErr);
+    AddLog(Format('sysinfo[%s] VUC 0x80: ok=%s len=%d err=%s',
+      [ATag, BoolToStr(Result, True), Length(AInfo), AReadErr]));
+    if Result then
+      SaveDiagDump('s17_sysinfo_' + ATag + '.bin', AInfo);
+  end;
+
+begin
+  Result := False;
+  ARes := Default(TSataFlashResult);
+  ARes.Family := 'phison';
+  ARes.Detected := True;
+  Log := '';
+  try
+    if not ReadSysInfo('before', Data, Err) then
+    begin
+      ARes.ControllerName := 'Phison PS3117 (S17)';
+      ARes.Error := 'Phison S17: не удалось прочитать System Info (VUC 0x80): ' + Err;
+      Exit;
+    end;
+    if Length(Data) < $182 then
+    begin
+      ARes.ControllerName := 'Phison PS3117 (S17)';
+      ARes.Error := Format('Phison S17: короткий System Info (%d байт).', [Length(Data)]);
+      Exit;
+    end;
+
+    SecurityLevel := Data[$179];
+    VucMode := Data[$17A];
+    KeyId := Integer((Word(Data[$180]) shl 8) or Word(Data[$181]));
+    if (KeyId < S17_KEY_ID_MIN) or (KeyId > S17_KEY_ID_VALID_MAX) then
+      KeyId := 1;
+    AddLog(Format('security_level=%d VucMode=%d key_id=%d', [SecurityLevel, VucMode, KeyId]));
+
+    if (SecurityLevel <> 2) and (SecurityLevel <> 3) then
+    begin
+      ARes.ControllerName := 'Phison PS3117 (S17)';
+      ARes.Error := Format('Phison S17: неожиданный security_level=%d (ожидается 2 или 3).',
+        [SecurityLevel]);
+      Exit;
+    end;
+
+    ReadOnlyRaw := False;
+    if VucMode = 4 then
+    begin
+      ARes.ControllerName := 'Phison PS3117 (S17, no lock)';
+      AddLog('VucMode=4: no lock, reading without handshake');
+    end
+    else if (VucMode = 3) and not AAllowUnlock then
+    begin
+      // Контроллер уже разблокирован, но ключ сессии неизвестен:
+      // сначала пробуем read-only чтение без изменения состояния.
+      ARes.ControllerName := 'Phison PS3117 (S17, unlocked)';
+      AddLog('VucMode=3: unlocked, trying read-only Flash Info without handshake');
+      ReadOnlyRaw := True;
+    end
+    else
+    begin
+      ARes.ControllerName := 'Phison PS3117 (S17, locked)';
+      if not AAllowUnlock then
+      begin
+        ARes.NeedsUnlock := True;
+        ARes.Error := Format('Phison S17: контроллер заблокирован (VucMode=%d, key=%d). Для чтения Flash ID требуется разблокировка S17 с подтверждением.', [VucMode, KeyId]);
+        AddLog('locked; unlock not permitted in this mode');
+        Exit;
+      end;
+
+      AddLog('unlock permitted; starting S17 unlock sequence');
+      if KeyId > S17_KEY_ID_MAX then
+      begin
+        ARes.ControllerName := 'Phison PS3117 (S17, locked)';
+        ARes.Error := Format('Phison S17: ключ разблокировки %d не поддерживается.', [KeyId]);
+        AddLog('unsupported key id');
+        Exit;
+      end;
+
+      if not S17DlmcEngineeringMode(Dev, Err) then
+      begin
+        ARes.ControllerName := 'Phison PS3117 (S17, locked)';
+        ARes.Error := 'Phison S17: не удалось включить engineering mode: ' + Err;
+        AddLog('DLMC failed: ' + Err);
+        Exit;
+      end;
+      AddLog('DLMC engineering mode ok');
+
+      if not S17VucNoData(Dev, S17_OP_UNLOCK_START, Err) then
+      begin
+        ARes.ControllerName := 'Phison PS3117 (S17, locked)';
+        ARes.Error := 'Phison S17: unlock start (VUC 0xC4): ' + Err;
+        AddLog('C4 failed: ' + Err);
+        Exit;
+      end;
+      AddLog('C4 unlock start ok');
+
+      // После C4 VLO читает служебный ответ handshake (VUC 0xE0, 512 байт)
+      // и требует, чтобы байт 3 был равен нулю.
+      if not S17VucRead(Dev, $E0, 512, 0, nil, HandshakeStatus, Err) then
+      begin
+        ARes.ControllerName := 'Phison PS3117 (S17, locked)';
+        ARes.Error := 'Phison S17: handshake status (VUC 0xE0): ' + Err;
+        AddLog('E0 failed: ' + Err);
+        Exit;
+      end;
+      SaveDiagDump('s17_handshake_status.bin', HandshakeStatus);
+      if (Length(HandshakeStatus) < 4) or (HandshakeStatus[3] <> 0) then
+      begin
+        ARes.ControllerName := 'Phison PS3117 (S17, locked)';
+        ARes.Error := 'Phison S17: handshake status (VUC 0xE0) содержит ошибку.';
+        AddLog('E0 status byte[3] is nonzero');
+        Exit;
+      end;
+      AddLog('E0 handshake status ok');
+
+      if not S17VucRead(Dev, S17_OP_UNLOCK_CHALLENGE, 1024, 0, nil, Challenge, Err) then
+      begin
+        ARes.ControllerName := 'Phison PS3117 (S17, locked)';
+        ARes.Error := 'Phison S17: unlock challenge (VUC 0xC5): ' + Err;
+        AddLog('C5 failed: ' + Err);
+        Exit;
+      end;
+      SaveDiagDump('s17_challenge.bin', Challenge);
+      AddLog(Format('C5 challenge ok (%d bytes)', [Length(Challenge)]));
+
+      if not S17BuildUnlockResponse(Challenge, KeyId, Response, SessionKey) then
+      begin
+        ARes.ControllerName := 'Phison PS3117 (S17, locked)';
+        ARes.Error := Format('Phison S17: не удалось вычислить ответ на challenge (key=%d; CRC или ключ не совпал).', [KeyId]);
+        AddLog('response generation failed (CRC mismatch or invalid key)');
+        Exit;
+      end;
+      SaveDiagDump('s17_response.bin', Response);
+      AddLog('response generated ok');
+
+      if not S17VucWrite(Dev, S17_OP_UNLOCK_RESPONSE, Response, Err) then
+      begin
+        ARes.ControllerName := 'Phison PS3117 (S17, locked)';
+        ARes.Error := 'Phison S17: unlock response (VUC 0xC6): ' + Err;
+        AddLog('C6 failed: ' + Err);
+        Exit;
+      end;
+      AddLog('C6 response write ok');
+
+      if not ReadSysInfo('after', Data, Err) then
+      begin
+        ARes.ControllerName := 'Phison PS3117 (S17, locked)';
+        ARes.Error := 'Phison S17: не удалось проверить состояние после разблокировки: ' + Err;
+        Exit;
+      end;
+      if Length(Data) < $17B then
+      begin
+        ARes.ControllerName := 'Phison PS3117 (S17, locked)';
+        ARes.Error := 'Phison S17: короткий System Info после разблокировки.';
+        Exit;
+      end;
+      VucMode := Data[$17A];
+      AddLog(Format('after unlock VucMode=%d', [VucMode]));
+      if (VucMode <> 3) and (VucMode <> 4) then
+      begin
+        ARes.ControllerName := 'Phison PS3117 (S17, locked)';
+        ARes.Error := Format('Phison S17: разблокировка не подтверждена (VucMode=%d).', [VucMode]);
+        Exit;
+      end;
+      ARes.ControllerName := 'Phison PS3117 (S17, unlocked)';
+      AddLog('controller unlocked successfully');
+    end;
+
+    // Сначала читаем infoblock контроллера (VUC 0xB1, 0x1800 байт), как VLO.
+    if S17VucRead(Dev, S17_OP_INFOBLOCK, $1800, 0, SessionKey, Infoblock, Err) then
+    begin
+      SaveDiagDump('s17_infoblock.bin', Infoblock);
+      AddLog(Format('VUC 0xB1 infoblock ok (%d bytes)', [Length(Infoblock)]));
+    end
+    else
+      AddLog('VUC 0xB1 infoblock failed: ' + Err);
+
+    if not S17VucRead(Dev, S17_OP_FLASHINFO, 512, 1, SessionKey, FlashInfo, Err) then
+    begin
+      if ReadOnlyRaw then
+      begin
+        ARes.NeedsUnlock := True;
+        ARes.ControllerName := 'Phison PS3117 (S17, unlocked)';
+        ARes.Error := 'Phison S17: для чтения Flash ID требуется handshake сессии S17 (VUC 0x90: ' + Err + ').';
+        AddLog('VUC 0x90 failed in read-only mode: ' + Err);
+        Exit;
+      end;
+      ARes.Error := 'Phison S17: Flash Info (VUC 0x90): ' + Err;
+      AddLog('VUC 0x90 failed: ' + Err);
+      Exit;
+    end;
+    SaveDiagDump('s17_flashinfo.bin', FlashInfo);
+    AddLog(Format('VUC 0x90 flash info ok (%d bytes)', [Length(FlashInfo)]));
+
+    SetLength(ARes.Banks, 0);
+    BankCount := Length(FlashInfo) div 8;
+    if BankCount > 64 then
+      BankCount := 64;
+    for I := 0 to BankCount - 1 do
+    begin
+      Offset := I * 8;
+      Bank := Copy(FlashInfo, Offset, 8);
+      if Bank[0] = $00 then
+        Continue;
+      if Bank[0] = $FF then
+        Continue;
+      SetLength(ARes.Banks, Length(ARes.Banks) + 1);
+      ARes.Banks[High(ARes.Banks)] := Bank;
+    end;
+    AddLog(Format('parsed %d NAND banks', [Length(ARes.Banks)]));
+    if Length(ARes.Banks) = 0 then
+    begin
+      if ReadOnlyRaw then
+      begin
+        ARes.NeedsUnlock := True;
+        ARes.ControllerName := 'Phison PS3117 (S17, unlocked)';
+        ARes.Error := 'Phison S17: для чтения Flash ID требуется handshake сессии S17 (подтвердите разблокировку).';
+        AddLog('no banks in read-only mode; session handshake required');
+        Exit;
+      end;
+      ARes.Error := 'Phison S17: Flash ID прочитан, но банки NAND не обнаружены';
+      Exit;
+    end;
+    Result := True;
+  finally
+    SaveDiagText('s17_unlock.log', Log);
+  end;
+end;
+
+
+function ReadPhisonSataFlashId(Dev: TStorageDevice; AAllowS17Unlock: Boolean;
+  out ARes: TSataFlashResult): Boolean;
 var
   Info: TS11SysInfo;
   Err, ModeText: string;
@@ -1089,15 +1627,23 @@ begin
   Result := False;
   ARes := Default(TSataFlashResult);
   ARes.Family := 'phison';
+  if IsPhisonS17Firmware(Dev.Info.Firmware) then
+  begin
+    Result := ReadPhisonS17FlashId(Dev, AAllowS17Unlock, ARes);
+    Exit;
+  end;
   if not TryPhisonS11SystemInfo(Dev, Info, Err) then
   begin
     ARes.Error := 'Phison S11: ' + Err;
     Exit;
   end;
+  ARes.Detected := True;
   ARes.ControllerName := 'Phison PS3111 (S11)';
   if Info.VucMode = 1 then
   begin
-    ARes.Error := Format('Phison S11: VUC заблокирован (mode=1, key=%d). Разблокировка в безопасном режиме не выполняется.', [Info.VucKey]);
+    ARes.ControllerName := 'Phison PS3111 (S11, VUC locked)';
+    ARes.Error := Format('Phison S11: VUC заблокирован (mode=1, key=%d). Чтение Flash ID без разблокировки недоступно (безопасный режим).', [Info.VucKey]);
+    SaveDiagText('phison_s11.log', ARes.Error + sLineBreak);
     Exit;
   end;
   case Info.VucMode of

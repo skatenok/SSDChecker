@@ -53,6 +53,8 @@ type
     pnlOvTop, pnlOvController, pnlHealthTop, pnlFlashTop, pnlToolsTop: TPanel;
     btnFullScan: TPanel;
     lblScanHint, lblOverviewController, lblHealthHint, lblController: TLabel;
+    lblForcePrompt, lblForceNote: TLabel;
+    pnlForceArrow: TPanel;
     lvOverview, lvHealth, lvBanks: TListView;
     mmSummary, mmHealthInfo, mmFlash, mmReportPreview: TMemo;
     btnHealthRefresh: TButton;
@@ -130,6 +132,8 @@ type
     procedure FormCreate(Sender: TObject);
     procedure FormDestroy(Sender: TObject);
     procedure FormShow(Sender: TObject);
+    procedure WndProc(var Message: TMessage); override;
+    procedure FormResize(Sender: TObject);
     procedure ForceTaskbarButton;
     procedure FixLayout;
     procedure lbDrivesDrawItem(Control: TWinControl; Index: Integer; Rect: TRect;
@@ -138,6 +142,7 @@ type
     procedure btnRefreshClick(Sender: TObject);
     procedure btnUpdateClick(Sender: TObject);
     procedure lblAuthorLinkClick(Sender: TObject);
+    procedure lblForceArrowClick(Sender: TObject);
     procedure UpdateAutoCheck;
     procedure StartUpdateCheck(AManual: Boolean);
     procedure StartUpdateDownload(const AInfo: TUpdateInfo);
@@ -385,6 +390,7 @@ begin
   OnCreate := FormCreate;
   OnDestroy := FormDestroy;
   OnShow := FormShow;
+  OnResize := FormResize;
 
   // Status bar goes first (bottom)
   sbStatus := TStatusBar.Create(Self);
@@ -744,21 +750,70 @@ begin
   pnlFlashTop := TPanel.Create(Self);
   pnlFlashTop.Parent := tabFlash;
   pnlFlashTop.Align := alTop;
-  pnlFlashTop.Height := 46;
+  pnlFlashTop.Height := 96;
   pnlFlashTop.BevelOuter := bvNone;
   pnlFlashTop.ParentBackground := True;
 
-  lblController := NewLabel(pnlFlashTop, 'Контроллер: не определён', 4, 13, 10, True);
+  // Строка 1: обнаруженный контроллер (длинный текст обрезается по ширине).
+  lblController := NewLabel(pnlFlashTop, 'Контроллер: не определён', 4, 6, 10, True);
+  lblController.AutoSize := False;
+  lblController.Width := 600;
+  lblController.Height := 22;
+  lblController.WordWrap := False;
+  lblController.ShowHint := True;
+
+  // Строка 2: явный выбор семейства контроллера для чтения Flash ID.
+  lblForcePrompt := NewLabel(pnlFlashTop, 'Семейство контроллера:', 4, 42, 9, False, FPal.Hint);
+  lblForcePrompt.AutoSize := True;
+
   cbController := TComboBox.Create(Self);
   cbController.Parent := pnlFlashTop;
   cbController.Style := csDropDownList;
-  cbController.Items.AddStrings(['Авто', 'SMI', 'Phison', 'Maxio']);
+  cbController.Font.Name := 'Segoe UI';
+  cbController.Font.Size := 10;
+  cbController.Items.Add('Авто (определить автоматически)');
+  cbController.Items.AddStrings(['SMI', 'Phison', 'Maxio']);
   cbController.Items.AddStrings(['Realtek', 'Marvell', 'Innogrit', 'Tenafe', 'Yeestor', 'SandForce']);
   cbController.ItemIndex := 0;
-  cbController.Left := 330;
-  cbController.Top := 8;
-  cbController.Width := 140;
-  btnFlash := NewButton(pnlFlashTop, 'Читать Flash ID', 452, 6, 170, 34, btnFlashClick);
+  cbController.Left := 176;
+  cbController.Top := 34;
+  cbController.Width := 250;
+  cbController.Height := 30;
+  cbController.ShowHint := True;
+  cbController.Hint := 'Семейство контроллера для чтения Flash ID. Обычно оставляйте «Авто»; ' +
+    'выберите вручную, если автоопределение не сработало.';
+
+  // Стрелка выпадающего списка поверх правого края комбобокса: в тёмной теме
+  // стандартная стрелка почти не видна, поэтому делаем её явной и кликабельной.
+  pnlForceArrow := TPanel.Create(Self);
+  pnlForceArrow.Parent := pnlFlashTop;
+  pnlForceArrow.BevelOuter := bvNone;
+  pnlForceArrow.StyleElements := [];
+  pnlForceArrow.Caption := '▼';
+  pnlForceArrow.Alignment := taCenter;
+  pnlForceArrow.VerticalAlignment := taVerticalCenter;
+  pnlForceArrow.Cursor := crHandPoint;
+  pnlForceArrow.Font.Name := 'Segoe UI';
+  pnlForceArrow.Font.Size := 9;
+  pnlForceArrow.Font.Style := [fsBold];
+  pnlForceArrow.Color := FPal.SegBg;
+  pnlForceArrow.Font.Color := FPal.SegText;
+  pnlForceArrow.OnClick := lblForceArrowClick;
+  pnlForceArrow.Top := cbController.Top;
+  pnlForceArrow.Height := cbController.Height;
+  pnlForceArrow.Width := 28;
+  pnlForceArrow.Left := cbController.Left + cbController.Width - pnlForceArrow.Width;
+  pnlForceArrow.BringToFront;
+
+  btnFlash := NewButton(pnlFlashTop, 'Читать Flash ID', 450, 32, 170, 34, btnFlashClick);
+
+  lblForceNote := NewLabel(pnlFlashTop,
+    'Если автоопределение не сработало, выберите семейство контроллера вручную.',
+    4, 72, 8, False, FPal.HintDim);
+  lblForceNote.AutoSize := False;
+  lblForceNote.Width := 600;
+  lblForceNote.Height := 18;
+  lblForceNote.WordWrap := False;
 
   mmFlash := TMemo.Create(Self);
   mmFlash.Parent := tabFlash;
@@ -1175,6 +1230,16 @@ begin
   lblScanHint.Font.Color := FPal.Hint;
   lblHealthHint.StyleElements := [];
   lblHealthHint.Font.Color := FPal.Hint;
+  lblForcePrompt.StyleElements := [];
+  lblForcePrompt.Font.Color := FPal.Hint;
+  lblForceNote.StyleElements := [];
+  lblForceNote.Font.Color := FPal.HintDim;
+  if pnlForceArrow <> nil then
+  begin
+    pnlForceArrow.Color := FPal.SegBg;
+    pnlForceArrow.Font.Color := FPal.SegText;
+    pnlForceArrow.BringToFront;
+  end;
   pnlOvController.Color := FPal.ControllerBarBg;
   lblOverviewController.StyleElements := [];
   lblOverviewController.Font.Color := FPal.ControllerAccent;
@@ -1195,17 +1260,72 @@ begin
   Invalidate;
 end;
 
+procedure ForceForegroundWindow(AHandle: HWND);
+var
+  FgHwnd: HWND;
+  FgThread, CurThread: DWORD;
+  Attached: Boolean;
+begin
+  if (AHandle = 0) or (not IsWindow(AHandle)) then
+    Exit;
+  CurThread := GetCurrentThreadId;
+  FgHwnd := GetForegroundWindow;
+  FgThread := 0;
+  if FgHwnd <> 0 then
+    FgThread := GetWindowThreadProcessId(FgHwnd, nil);
+  Attached := False;
+  if (FgThread <> 0) and (FgThread <> CurThread) then
+    Attached := AttachThreadInput(CurThread, FgThread, True);
+  try
+    ShowWindow(AHandle, SW_SHOW);
+    SetWindowPos(AHandle, HWND_TOPMOST, 0, 0, 0, 0,
+      SWP_NOMOVE or SWP_NOSIZE or SWP_SHOWWINDOW);
+    SetWindowPos(AHandle, HWND_NOTOPMOST, 0, 0, 0, 0,
+      SWP_NOMOVE or SWP_NOSIZE or SWP_SHOWWINDOW);
+    BringWindowToTop(AHandle);
+    SetForegroundWindow(AHandle);
+    SetActiveWindow(AHandle);
+    SetFocus(AHandle);
+  finally
+    if Attached then
+      AttachThreadInput(CurThread, FgThread, False);
+  end;
+end;
+
 procedure TMainForm.ApplyTheme(ALight: Boolean);
+var
+  OldHandle: HWND;
+  WasVisible, WasForeground: Boolean;
 begin
   if FThemeLight = ALight then
   begin
     UpdateSegmentColors;
     Exit;
   end;
+
+  OldHandle := Handle;
+  WasVisible := IsWindowVisible(Handle);
+  WasForeground := GetForegroundWindow = Handle;
+
   FThemeLight := ALight;
   InitPalette;
   LoadThemeStyle(ALight);
   ApplyThemeColors;
+  FixLayout;
+
+  // Окно обычно не пересоздаётся (см. WndProc). Но если VCL всё же
+  // пересоздаст HWND, возвращаем окно на передний план и не теряем фокус.
+  if Handle <> OldHandle then
+  begin
+    ForceTaskbarButton;
+    if WasVisible then
+    begin
+      if not IsWindowVisible(Handle) then
+        ShowWindow(Handle, SW_SHOW);
+      if WasForeground then
+        ForceForegroundWindow(Handle);
+    end;
+  end;
 end;
 
 procedure TMainForm.segFilterClick(Sender: TObject);
@@ -1252,7 +1372,7 @@ begin
   end
   else
   begin
-    lblAdmin.Caption := '● Ограниченный доступ: запустите от имени администратора';
+    lblAdmin.Caption := '● Нужны права администратора';
     lblAdmin.StyleElements := [];
     lblAdmin.Font.Color := FPal.AdminWarn;
   end;
@@ -1333,6 +1453,67 @@ begin
     UpdateAutoCheck;
 end;
 
+procedure RefreshStyleHookColors(AControl: TWinControl);
+var
+  I: Integer;
+  C: TControl;
+  DC: HDC;
+begin
+  // Некоторые стандартные контролы (TMemo, TListBox, TComboBox) кэшируют
+  // цвета кисти в style hook. При смене стиля без пересоздания окна
+  // обновляем кэш, отправив им CN_CTLCOLORSTATIC с рабочим DC.
+  for I := 0 to AControl.ControlCount - 1 do
+  begin
+    C := AControl.Controls[I];
+    if not (C is TWinControl) then
+      Continue;
+    if ((C is TCustomEdit) or (C is TCustomListBox) or (C is TCustomComboBox)) and
+      TWinControl(C).HandleAllocated then
+    begin
+      DC := GetDC(TWinControl(C).Handle);
+      if DC <> 0 then
+      try
+        SendMessage(TWinControl(C).Handle, CN_CTLCOLORSTATIC, WPARAM(DC),
+          LPARAM(TWinControl(C).Handle));
+      finally
+        ReleaseDC(TWinControl(C).Handle, DC);
+      end;
+    end;
+    RefreshStyleHookColors(TWinControl(C));
+  end;
+end;
+
+procedure TMainForm.WndProc(var Message: TMessage);
+begin
+  // VCL по умолчанию на CM_CUSTOMSTYLECHANGED пересоздаёт окно формы
+  // (CM_RECREATEWND): окно на мгновение исчезает и теряет активацию.
+  // Применяем новый стиль без пересоздания HWND: рассылаем CM_STYLECHANGED
+  // дочерним контролам и перерисовываем окно вместе с рамкой.
+  if (Message.Msg = CM_CUSTOMSTYLECHANGED) and HandleAllocated then
+  begin
+    SendMessage(Handle, WM_SETREDRAW, 0, 0);
+    try
+      Perform(CM_STYLECHANGED, 0, 0);
+      RefreshStyleHookColors(Self);
+    finally
+      SendMessage(Handle, WM_SETREDRAW, 1, 0);
+      SetWindowPos(Handle, 0, 0, 0, 0, 0,
+        SWP_NOMOVE or SWP_NOSIZE or SWP_NOZORDER or SWP_NOACTIVATE or SWP_FRAMECHANGED);
+      RedrawWindow(Handle, nil, 0,
+        RDW_INVALIDATE or RDW_ERASE or RDW_FRAME or RDW_ALLCHILDREN or RDW_UPDATENOW);
+    end;
+    Exit;
+  end;
+  inherited WndProc(Message);
+end;
+
+procedure TMainForm.FormResize(Sender: TObject);
+begin
+  if pnlTop = nil then
+    Exit;
+  FixLayout;
+end;
+
 procedure TMainForm.ForceTaskbarButton;
 var
   ExStyle: NativeInt;
@@ -1347,7 +1528,11 @@ begin
 end;
 
 procedure TMainForm.FixLayout;
+var
+  AdminLeft, AdminWidth: Integer;
 begin
+  if (pnlTop = nil) or (pnlFlashTop = nil) or (lbDrives = nil) then
+    Exit;
   // Left column: drive list stretches down to the bottom-left hint
   lbDrives.Left := 0;
   lbDrives.Top := PX(44);
@@ -1356,22 +1541,48 @@ begin
   lblDrivesHint.Width := pnlLeft.ClientWidth - PX(36);
   lbDrives.Height := lblDrivesHint.Top - PX(8) - lbDrives.Top;
 
-  // Right-anchored controls need explicit positions after the form has its real size
-  btnRefresh.Left := pnlTop.ClientWidth - btnRefresh.Width - PX(20);
-  lblAdmin.Width := PX(400);
-  lblAdmin.Left := btnRefresh.Left - lblAdmin.Width - PX(14);
-  btnUpdate.Left := lblAdmin.Left - btnUpdate.Width - PX(14);
-  lblBadge.Left := pnlDrive.ClientWidth - lblBadge.Width - PX(26);
-
-  btnHealthRefresh.Left := pnlHealthTop.ClientWidth - btnHealthRefresh.Width - PX(4);
-  btnFullScan.Left := pnlOvTop.ClientWidth - btnFullScan.Width - PX(4);
-  pnlTheme.Left := btnUpdate.Left - pnlTheme.Width - PX(14);
+  // Заголовок: левая группа (название/автор) не должна пересекаться с темой
   lblMadeBy.Left := lblTitle.Left + lblTitle.Width + PX(14);
   lblMadeBy.Top := lblTitle.Top + (lblTitle.Height - lblMadeBy.Height) div 2 + PX(1);
   lblAuthorLink.Left := lblMadeBy.Left + lblMadeBy.Width + PX(5);
   lblAuthorLink.Top := lblMadeBy.Top;
+
+  // Right-anchored controls need explicit positions after the form has its real size
+  btnRefresh.Left := pnlTop.ClientWidth - btnRefresh.Width - PX(20);
+  btnUpdate.Left := btnRefresh.Left - btnUpdate.Width - PX(14);
+  pnlTheme.Left := btnUpdate.Left - pnlTheme.Width - PX(14);
+  lblBadge.Left := pnlDrive.ClientWidth - lblBadge.Width - PX(26);
+
+  // Статус администратора сжимается под свободное место между автором и темой
+  AdminLeft := lblAuthorLink.Left + lblAuthorLink.Width + PX(20);
+  AdminWidth := pnlTheme.Left - PX(14) - AdminLeft;
+  if AdminWidth >= PX(120) then
+  begin
+    if AdminWidth > PX(400) then
+      AdminWidth := PX(400);
+    lblAdmin.Visible := True;
+    lblAdmin.Width := AdminWidth;
+    lblAdmin.Left := pnlTheme.Left - PX(14) - AdminWidth;
+  end
+  else
+    lblAdmin.Visible := False;
+
+  btnHealthRefresh.Left := pnlHealthTop.ClientWidth - btnHealthRefresh.Width - PX(4);
+  btnFullScan.Left := pnlOvTop.ClientWidth - btnFullScan.Width - PX(4);
   pnlDriveFilter.Left := pnlLeft.ClientWidth - pnlDriveFilter.Width - PX(16);
   pnlDriveFilter.Top := PX(10);
+
+  // Вкладка NAND Flash: длинный статус контроллера не наезжает на комбобокс
+  lblController.Width := pnlFlashTop.ClientWidth - PX(8);
+  if pnlForceArrow <> nil then
+  begin
+    pnlForceArrow.Left := cbController.Left + cbController.Width - PX(28);
+    pnlForceArrow.Top := cbController.Top;
+    pnlForceArrow.Width := PX(28);
+    pnlForceArrow.Height := cbController.Height;
+  end;
+  btnFlash.Left := cbController.Left + cbController.Width + PX(24);
+  lblForceNote.Width := pnlFlashTop.ClientWidth - PX(8);
 
   // Fit the last table column to the available width
   if lvOverview.Columns.Count >= 2 then
@@ -1824,6 +2035,7 @@ begin
     if FSnapshot = nil then
     begin
       lblController.Caption := 'Контроллер: не определён';
+      lblController.Hint := lblController.Caption;
       mmFlash.Text := '';
       Exit;
     end;
@@ -1831,6 +2043,7 @@ begin
     if not F.Attempted then
     begin
       lblController.Caption := 'Контроллер: не определён';
+      lblController.Hint := lblController.Caption;
       mmFlash.Text := 'Flash ID ещё не запрашивался. Нажмите «Читать Flash ID» или «Полная диагностика».';
       Exit;
     end;
@@ -1838,6 +2051,7 @@ begin
       lblController.Caption := 'Контроллер: ' + F.ControllerName
     else
       lblController.Caption := 'Контроллер: не определён';
+    lblController.Hint := lblController.Caption;
 
     if F.Supported then
     begin
@@ -2355,12 +2569,32 @@ begin
   end;
 end;
 
+procedure TMainForm.lblForceArrowClick(Sender: TObject);
+begin
+  if (cbController <> nil) and cbController.Enabled then
+  begin
+    cbController.SetFocus;
+    cbController.DroppedDown := True;
+  end;
+end;
+
 procedure TMainForm.btnFlashClick(Sender: TObject);
 var
   D: TDriveInfo;
   Dev: TStorageDevice;
   Reader: TFlashIdReader;
   Res: TFlashIdResult;
+  F: string;
+
+  procedure ApplyFlashResult;
+  begin
+    FSnapshot.Flash := Res;
+    UpdateSnapshotCache;
+    UpdateFlashTab;
+    UpdateOverview;
+    UpdateReportPreview;
+  end;
+
 begin
   if FSnapshot = nil then
     Exit;
@@ -2371,17 +2605,55 @@ begin
     sbStatus.SimpleText := 'Чтение Flash ID...';
     Application.ProcessMessages;
     try
+      F := CurrentForceController;
       Reader := TFlashIdReader.Create(FDb);
       try
-        Res := Reader.Read(Dev, CurrentForceController);
+        // Обычное чтение всегда read-only. Разблокировка S17 выполняется
+        // только после двух явных подтверждений пользователя.
+        Res := Reader.Read(Dev, F, False);
+        if Res.NeedsUnlock then
+        begin
+          if MessageBox(Handle,
+            'Внимание! Обнаружен контроллер Phison PS3117 (S17) в заблокированном состоянии.' + sLineBreak + sLineBreak +
+            'Для чтения Flash ID потребуется разблокировка: будут отправлены служебные команды ATA/VUC ' +
+            '(engineering mode 0x92, C4/E0/C5/C6), изменяющие состояние контроллера.' + sLineBreak + sLineBreak +
+            'Кратко об опасностях:' + sLineBreak +
+            '• контроллер временно переходит в сервисный (разблокированный) режим;' + sLineBreak +
+            '• прерывание питания/связи или ошибка handshake могут оставить его' + sLineBreak +
+            '  в промежуточном состоянии до перезагрузки;' + sLineBreak +
+            '• возможны сбои или потеря данных, особенно на системном диске;' + sLineBreak +
+            '• сервисные команды не документированы и не гарантируются производителем.' + sLineBreak + sLineBreak +
+            'Продолжить подготовку к разблокировке?',
+            'Разблокировка Phison S17',
+            MB_ICONWARNING or MB_YESNO or MB_DEFBUTTON2) <> IDYES then
+          begin
+            ApplyFlashResult;
+            sbStatus.SimpleText := 'Разблокировка S17 отменена пользователем';
+            Exit;
+          end;
+
+          if MessageBox(Handle,
+            'Подтвердите разблокировку Phison S17 ещё раз.' + sLineBreak + sLineBreak +
+            'Во время разблокировки не отключайте питание и не запускайте операции с накопителем.' + sLineBreak +
+            'Разблокировка меняет состояние контроллера; при сбое или ошибке handshake диск может' + sLineBreak +
+            'потребовать перезагрузки/переподключения, а данные на диске могут пострадать.' + sLineBreak +
+            'Убедитесь, что важные данные сохранены, и лучше используйте несистемный диск.' + sLineBreak + sLineBreak +
+            'Выполнить разблокировку S17 и прочитать Flash ID?',
+            'Подтверждение разблокировки Phison S17',
+            MB_ICONWARNING or MB_YESNO or MB_DEFBUTTON2) <> IDYES then
+          begin
+            ApplyFlashResult;
+            sbStatus.SimpleText := 'Разблокировка S17 отменена пользователем';
+            Exit;
+          end;
+
+          // Пользователь подтвердил оба предупреждения — запускаем S17 unlock.
+          Res := Reader.Read(Dev, F, True);
+        end;
       finally
         Reader.Free;
       end;
-      FSnapshot.Flash := Res;
-      UpdateSnapshotCache;
-      UpdateFlashTab;
-      UpdateOverview;
-      UpdateReportPreview;
+      ApplyFlashResult;
       if Res.Supported then
         sbStatus.SimpleText := Format('Flash ID: контроллер %s, банков: %d', [Res.ControllerName, Length(Res.Banks)])
       else

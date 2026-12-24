@@ -13,6 +13,7 @@ type
 
 function Aes128EncryptBlock(const AKey, AInput: TBytes): TBytes;
 function Aes128CbcEncrypt(const AKey, AIv, AData: TBytes): TBytes;
+function Aes256CbcEncrypt(const AKey, AIv, AData: TBytes): TBytes;
 
 implementation
 
@@ -221,4 +222,81 @@ begin
   end;
 end;
 
+
+type
+  TAes256RoundKeys = array[0..14] of TAesBlock;
+
+procedure ExpandKey256(const AKey: TBytes; out ARoundKeys: TAes256RoundKeys);
+var
+  W: array[0..59] of Cardinal;
+  I, C: Integer;
+  Temp: Cardinal;
+begin
+  if Length(AKey) <> 32 then
+    raise EArgumentException.Create('AES-256 key must be 32 bytes');
+  for I := 0 to 7 do
+    W[I] := (Cardinal(AKey[I * 4]) shl 24) or (Cardinal(AKey[I * 4 + 1]) shl 16) or
+            (Cardinal(AKey[I * 4 + 2]) shl 8) or Cardinal(AKey[I * 4 + 3]);
+  for I := 8 to 59 do
+  begin
+    Temp := W[I - 1];
+    if (I mod 8) = 0 then
+      Temp := SubWord(RotWord(Temp)) xor (Cardinal(Rcon[I div 8]) shl 24)
+    else if (I mod 8) = 4 then
+      Temp := SubWord(Temp);
+    W[I] := W[I - 8] xor Temp;
+  end;
+  for I := 0 to 14 do
+    for C := 0 to 3 do
+    begin
+      ARoundKeys[I][C * 4] := Byte(W[I * 4 + C] shr 24);
+      ARoundKeys[I][C * 4 + 1] := Byte(W[I * 4 + C] shr 16);
+      ARoundKeys[I][C * 4 + 2] := Byte(W[I * 4 + C] shr 8);
+      ARoundKeys[I][C * 4 + 3] := Byte(W[I * 4 + C]);
+    end;
+end;
+
+procedure EncryptBlockWithKeys256(const ARoundKeys: TAes256RoundKeys; var S: TAesBlock);
+var
+  Round: Integer;
+begin
+  AddRoundKey(S, ARoundKeys[0]);
+  for Round := 1 to 13 do
+  begin
+    SubBytes(S);
+    ShiftRows(S);
+    MixColumns(S);
+    AddRoundKey(S, ARoundKeys[Round]);
+  end;
+  SubBytes(S);
+  ShiftRows(S);
+  AddRoundKey(S, ARoundKeys[14]);
+end;
+
+function Aes256CbcEncrypt(const AKey, AIv, AData: TBytes): TBytes;
+var
+  RoundKeys: TAes256RoundKeys;
+  Prev, Block: TAesBlock;
+  Offset, I: Integer;
+begin
+  if (Length(AKey) <> 32) or (Length(AIv) <> 16) then
+    raise EArgumentException.Create('AES-256 CBC requires 32-byte key and 16-byte IV');
+  if (Length(AData) mod 16) <> 0 then
+    raise EArgumentException.Create('AES-256 CBC data length must be a multiple of 16');
+  ExpandKey256(AKey, RoundKeys);
+  SetLength(Result, Length(AData));
+  Prev := BytesToBlock(AIv, 0);
+  Offset := 0;
+  while Offset < Length(AData) do
+  begin
+    Block := BytesToBlock(AData, Offset);
+    for I := 0 to 15 do
+      Block[I] := Block[I] xor Prev[I];
+    EncryptBlockWithKeys256(RoundKeys, Block);
+    for I := 0 to 15 do
+      Result[Offset + I] := Block[I];
+    Prev := Block;
+    Inc(Offset, 16);
+  end;
+end;
 end.
