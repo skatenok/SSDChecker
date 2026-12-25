@@ -11,7 +11,7 @@ uses
   System.Net.URLClient, Winapi.Windows, Winapi.ShellAPI;
 
 const
-  APP_VERSION = '1.1.5';
+  APP_VERSION = '1.1.6';
   GITHUB_OWNER = 'skatenok';
   GITHUB_REPO = 'SSDChecker';
   GITHUB_USER_URL = 'https://github.com/skatenok';
@@ -341,39 +341,35 @@ begin
     Client := THttpClient.Create;
     try
       Client.ConnectionTimeout := 6000;
-      Client.ResponseTimeout := 60000;
+      Client.ResponseTimeout := 30000;
       Client.UserAgent := AUserAgent;
       Client.HandleRedirects := True;
-      FS := TFileStream.Create(Tmp, fmCreate);
       try
+        FS := TFileStream.Create(Tmp, fmCreate);
         try
           Resp := Client.Get(Url, FS);
           StatusCode := Resp.StatusCode;
           Resp := nil;
-          if (StatusCode <> 200) or not IsValidPeFile(Tmp, AInfo.AssetSize) then
-          begin
-            if StatusCode <> 200 then
-              LastError := Format('HTTP %d', [StatusCode])
-            else
-              LastError := 'Загруженный файл повреждён или не является установщиком';
-          end
-          else
-          begin
-            FS.Free; // close before moving
-            FS := nil;
-            if MoveFileEx(PChar(Tmp), PChar(ADestFile), MOVEFILE_REPLACE_EXISTING) then
-            begin
-              Result := True;
-              Exit;
-            end;
-            LastError := 'Не удалось сохранить установщик: ' + SysErrorMessage(GetLastError);
-          end;
-        except
-          on E: Exception do
-            LastError := E.Message;
+        finally
+          // Close the file before validation: IsValidPeFile opens it for
+          // reading, and fmCreate keeps it exclusively locked.
+          FS.Free;
         end;
-      finally
-        FS.Free;
+
+        if StatusCode <> 200 then
+          LastError := Format('HTTP %d', [StatusCode])
+        else if not IsValidPeFile(Tmp, AInfo.AssetSize) then
+          LastError := 'Загруженный файл повреждён или не является установщиком'
+        else if MoveFileEx(PChar(Tmp), PChar(ADestFile), MOVEFILE_REPLACE_EXISTING) then
+        begin
+          Result := True;
+          Exit;
+        end
+        else
+          LastError := 'Не удалось сохранить установщик: ' + SysErrorMessage(GetLastError);
+      except
+        on E: Exception do
+          LastError := E.Message;
       end;
     finally
       Client.Free;
