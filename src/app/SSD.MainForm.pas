@@ -11,7 +11,7 @@ uses
   Winapi.Windows, Winapi.Messages, Vcl.Graphics, Vcl.Controls, Vcl.Forms,
   Vcl.Dialogs, Vcl.StdCtrls, Vcl.ExtCtrls, Vcl.ComCtrls, Vcl.Menus, Vcl.Themes, Vcl.Clipbrd,
   SSD.Types, SSD.Utils, SSD.NandDb, SSD.Platform, SSD.WinApi, SSD.Service, SSD.Smart,
-  SSD.FlashId, SSD.Report, SSD.Benchmark, SSD.Update;
+  SSD.FlashId, SSD.Report, SSD.Benchmark, SSD.H2Test, SSD.Update, SSD.I18n;
 
 procedure EnableHighDpi;
 
@@ -20,6 +20,21 @@ type
   public
     property Font;
     property ParentFont;
+    property MouseCapture;
+    property OnMouseWheel;
+  end;
+
+  // График с собственной двойной буферизацией: при перетаскивании
+  // и масштабировании не мелькает фон.
+  THtGraphView = class(TCustomControl)
+  private
+    FOnGraphPaint: TNotifyEvent;
+    procedure WMEraseBkgnd(var Message: TWMEraseBkgnd); message WM_ERASEBKGND;
+  protected
+    procedure Paint; override;
+  public
+    constructor Create(AOwner: TComponent); override;
+    property OnGraphPaint: TNotifyEvent read FOnGraphPaint write FOnGraphPaint;
   end;
 
   TSnapshotCacheEntry = record
@@ -41,7 +56,7 @@ type
   private
     // Layout
     pnlTop, pnlLeft, pnlMain, pnlDrive, pnlTabs: TPanel;
-    lblTitle, lblMadeBy, lblAuthorLink, lblSubtitle, lblAdmin, lblDrives, lblDrivesHint: TLabel;
+    lblTitle, lblMadeBy, lblAuthorLink, lblAdmin, lblDrives, lblDrivesHint: TLabel;
     btnRefresh, btnUpdate: TButton;
     lbDrives: TListBox;
     lblModel, lblMeta: TLabel;
@@ -49,7 +64,7 @@ type
     lblBadgeText: TLabel;
     pcMain: TPageControl;
     // Overview
-    tabOverview, tabHealth, tabFlash, tabTools, tabReport: TTabSheet;
+    tabOverview, tabHealth, tabFlash, tabTools, tabVolume, tabReport: TTabSheet;
     pnlOvUpper, pnlOvLower, pnlOvTop, pnlOvController, pnlHealthTop, pnlFlashTop, pnlToolsTop: TPanel;
     spOvSplit, spHealthSplit, spFlashSplit: TSplitter;
     FColDragLV: TListView;
@@ -64,7 +79,8 @@ type
     cbController: TComboBox;
     btnFlash: TButton;
     // Tools
-    gbTrim, gbHmb, gbBench, gbDanger: TGroupBox;
+    sbTools: TScrollBox;
+    gbTrim, gbHmb, gbBench, gbHTest, gbDanger: TGroupBox;
     lblTrimInfo, lblHmbInfo: TMemo;
     lblDanger, lblEraseInfo: TLabel;
     btnTrim, btnHmb, btnSecureErase: TButton;
@@ -74,6 +90,25 @@ type
     btnPath, btnBenchStart, btnBenchCancel: TButton;
     pbBench: TProgressBar;
     mmBenchRes: TMemo;
+    // H2Test-режим (линейная запись и проверка свободного места)
+    lblHtPath, lblHtFree, lblHtLimit, lblHtStatus: TLabel;
+    edtHtPath, edtHtLimit: TEdit;
+    btnHtPath, btnHtStart, btnHtCancel, btnHtDelete: TButton;
+    pbHt: TProgressBar;
+    pbHtGraph: TPaintBox;
+    mmHtRes: TMemo;
+    FHtFullForm: TForm;
+    FHtFullGraph: THtGraphView;
+    FHtGraphMenu: TPopupMenu;
+    miHtGraphOpen, miHtGraphSave: TMenuItem;
+    FHtWorker: TThread;
+    FHtTimer: TTimer;
+    FHtZoomL, FHtZoomR: Double;
+    FHtPanning: Boolean;
+    FHtPanStartX: Integer;
+    FHtPanStartL, FHtPanStartR: Double;
+    FHtPanNextPaint: UInt64;
+    FHealthBaseText: string;
     // Report
     lblReportHint, lblReportPath: TLabel;
     btnSaveHtml, btnSaveJson, btnSaveMd: TButton;
@@ -86,15 +121,18 @@ type
     miMemoCopy, miMemoCopyAll: TMenuItem;
     FContextList: TListView;
     FContextMemo: TMemo;
-    pnlDriveFilter, pnlTheme: TPanel;
-    segFilterSsd, segFilterHdd, segFilterAll: TPanel;
-    segThemeDark, segThemeLight: TPanel;
+    pnlDriveFilter, pnlTheme, pnlLang: TPanel;
+    segFilterSsd, segFilterFlash, segFilterHdd, segFilterAll: TPanel;
+    segThemeDark, segThemeLight, segLangRu, segLangEn: TPanel;
     FStyleDark, FStyleLight: TStyleManager.TStyleServicesHandle;
 
     FDb: TNandDatabase;
     FDrives: TArray<TDriveInfo>;
     FSnapshot: TDriveSnapshot;
     FBenchCancel: Boolean;
+    FHtCancel, FHtRunning: Boolean;
+    FHtSamples: TArray<TH2TestSample>;
+    FHtTrackedFiles: TArray<string>;
     FBusy: Boolean;
     FUpdateThread: TThread;
     FUpdateBusy, FUpdateManual, FAutoUpdateChecked: Boolean;
@@ -139,11 +177,15 @@ type
     procedure UpdateSegmentColors;
     procedure segFilterClick(Sender: TObject);
     procedure segThemeClick(Sender: TObject);
+    procedure segLangClick(Sender: TObject);
+    procedure ApplyLanguage;
     procedure BuildOverviewTab;
     procedure BuildHealthTab;
     procedure BuildFlashTab;
     procedure BuildToolsTab;
+    procedure BuildVolumeCheckTab;
     procedure BuildReportTab;
+    procedure ApplySelectedDrivePaths;
 
     procedure FormCreate(Sender: TObject);
     procedure FormDestroy(Sender: TObject);
@@ -196,6 +238,40 @@ type
     procedure btnPathClick(Sender: TObject);
     procedure btnBenchStartClick(Sender: TObject);
     procedure btnBenchCancelClick(Sender: TObject);
+    procedure btnHtPathClick(Sender: TObject);
+    procedure btnHtStartClick(Sender: TObject);
+    procedure btnHtCancelClick(Sender: TObject);
+    procedure btnHtDeleteClick(Sender: TObject);
+    procedure edtHtPathChange(Sender: TObject);
+    procedure HtGraphPaint(Sender: TObject);
+    procedure HtGraphClick(Sender: TObject);
+    procedure HtGraphMenuOpenClick(Sender: TObject);
+    procedure HtGraphMenuSaveClick(Sender: TObject);
+    procedure HtFullGraphPaint(Sender: TObject);
+    procedure HtFullFormKeyDown(Sender: TObject; var Key: Word; Shift: TShiftState);
+    procedure btnHtFullSaveClick(Sender: TObject);
+    procedure btnHtFullCloseClick(Sender: TObject);
+    procedure ShowHtFullGraph;
+    procedure SaveHtGraphInteractive;
+    procedure DrawHtGraph(ACanvas: TCanvas; AWidth, AHeight: Integer; AScale: Double;
+      AViewL, AViewR: Double);
+    procedure HtTimerTick(Sender: TObject);
+    procedure UpdateHtFromWorker;
+    procedure FinishHtTest;
+    procedure AddHtSample(const ASample: TH2TestSample);
+    procedure HtFullGraphMouseWheel(Sender: TObject; Shift: TShiftState;
+      WheelDelta: Integer; MousePos: TPoint; var Handled: Boolean);
+    procedure HtFullGraphMouseDown(Sender: TObject; Button: TMouseButton;
+      Shift: TShiftState; X, Y: Integer);
+    procedure HtFullGraphMouseMove(Sender: TObject; Shift: TShiftState; X, Y: Integer);
+    procedure HtFullGraphMouseUp(Sender: TObject; Button: TMouseButton;
+      Shift: TShiftState; X, Y: Integer);
+    procedure HtFullGraphDblClick(Sender: TObject);
+    procedure HtFullGraphZoom(AAnchorFrac, AFactor: Double);
+    procedure UpdateHtGraphCursor;
+    procedure UpdateHtFreeSpace;
+    procedure UpdateHtDeleteButton;
+    procedure AddHtTrackedFile(const APath: string);
     procedure btnSecureEraseClick(Sender: TObject);
     procedure btnSaveHtmlClick(Sender: TObject);
     procedure btnSaveJsonClick(Sender: TObject);
@@ -213,6 +289,9 @@ type
     procedure UpdateHeader;
     procedure UpdateOverview;
     procedure UpdateHealth;
+    function HealthInfoTextForItem(Item: TListItem): string;
+    procedure ShowHealthInfoForItem(Item: TListItem);
+    procedure lvHealthClick(Sender: TObject);
     procedure UpdateFlashTab;
     procedure UpdateTools;
     procedure UpdateReportPreview;
@@ -231,7 +310,194 @@ var
 implementation
 
 uses
-  System.Math;
+  System.Math, System.SyncObjs, Vcl.Imaging.pngimage;
+
+const
+  IOCTL_STORAGE_GET_DEVICE_NUMBER_ = $002D1080;
+
+type
+  TStorageDeviceNumberInfo = record
+    DeviceType: Cardinal;
+    DeviceNumber: Cardinal;
+    PartitionNumber: Cardinal;
+  end;
+
+constructor THtGraphView.Create(AOwner: TComponent);
+begin
+  inherited Create(AOwner);
+  DoubleBuffered := True;
+  ControlStyle := ControlStyle + [csOpaque];
+end;
+
+procedure THtGraphView.WMEraseBkgnd(var Message: TWMEraseBkgnd);
+begin
+  // Фон полностью перерисовывается в Paint — не даём Windows стирать область отдельно.
+  Message.Result := 1;
+end;
+
+procedure THtGraphView.Paint;
+begin
+  inherited;
+  if Assigned(FOnGraphPaint) then
+    FOnGraphPaint(Self);
+end;
+
+function VolumeRootForDisk(ADiskIndex: Integer): string;
+var
+  Buf: array[0..1023] of Char;
+  Len, I: DWORD;
+  Root, Target: string;
+  H: THandle;
+  SDN: TStorageDeviceNumberInfo;
+  Bytes: DWORD;
+begin
+  Result := '';
+  if ADiskIndex < 0 then
+    Exit;
+  Len := GetLogicalDriveStrings(SizeOf(Buf) div SizeOf(Char) - 1, Buf);
+  if Len = 0 then
+    Exit;
+  I := 0;
+  while I < Len do
+  begin
+    Root := PChar(@Buf[I]);
+    Inc(I, Length(Root) + 1);
+    if (Length(Root) < 2) or (Root[2] <> ':') then
+      Continue;
+    // Пропускаем пустые/недоступные тома (например, кардридер без карты или CD-ROM).
+    if not DirectoryExists(Root) then
+      Continue;
+    case GetDriveType(PChar(Root)) of
+      DRIVE_FIXED, DRIVE_REMOVABLE, DRIVE_RAMDISK:
+        ;
+    else
+      Continue;
+    end;
+    Target := '\\.\' + Copy(Root, 1, 2);
+    H := CreateFile(PChar(Target), 0, FILE_SHARE_READ or FILE_SHARE_WRITE, nil,
+      OPEN_EXISTING, 0, 0);
+    if H = INVALID_HANDLE_VALUE then
+      Continue;
+    try
+      Bytes := 0;
+      FillChar(SDN, SizeOf(SDN), 0);
+      if DeviceIoControl(H, IOCTL_STORAGE_GET_DEVICE_NUMBER_, nil, 0,
+        @SDN, SizeOf(SDN), Bytes, nil) and
+        (SDN.DeviceNumber = Cardinal(ADiskIndex)) then
+      begin
+        Result := Root;
+        Exit;
+      end;
+    finally
+      CloseHandle(H);
+    end;
+  end;
+end;
+
+type
+  TH2TestWorker = class(TThread)
+  private
+    FCfg: TH2TestConfig;
+    FResult: TH2TestResult;
+    FLock: TCriticalSection;
+    FQueuedSamples: TArray<TH2TestSample>;
+    FPendingPhase: TH2TestPhase;
+    FPendingDone, FPendingTotal: UInt64;
+    FPendingElapsed: Double;
+    FPendingSpeed: Double;
+    FHasProgress: Boolean;
+    FCancelFlag: Integer;
+    procedure Progress(const ASample: TH2TestSample; APhase: TH2TestPhase;
+      ADoneBytes, ATotalBytes: UInt64; AElapsedSec: Double);
+    function CancelRequested: Boolean;
+  protected
+    procedure Execute; override;
+  public
+    constructor Create(const ACfg: TH2TestConfig);
+    destructor Destroy; override;
+    procedure RequestCancel;
+    function TakeProgress(out APhase: TH2TestPhase; out ADoneBytes, ATotalBytes: UInt64;
+      out AElapsedSec, ASpeedMBps: Double; out ASamples: TArray<TH2TestSample>): Boolean;
+    property TestResult: TH2TestResult read FResult;
+  end;
+
+constructor TH2TestWorker.Create(const ACfg: TH2TestConfig);
+begin
+  inherited Create(True);
+  FreeOnTerminate := False;
+  FCfg := ACfg;
+  FLock := TCriticalSection.Create;
+  FCancelFlag := 0;
+end;
+
+destructor TH2TestWorker.Destroy;
+begin
+  FLock.Free;
+  inherited;
+end;
+
+procedure TH2TestWorker.RequestCancel;
+begin
+  InterlockedExchange(FCancelFlag, 1);
+end;
+
+function TH2TestWorker.CancelRequested: Boolean;
+begin
+  Result := InterlockedCompareExchange(FCancelFlag, 0, 0) <> 0;
+end;
+
+procedure TH2TestWorker.Progress(const ASample: TH2TestSample; APhase: TH2TestPhase;
+  ADoneBytes, ATotalBytes: UInt64; AElapsedSec: Double);
+begin
+  FLock.Enter;
+  try
+    SetLength(FQueuedSamples, Length(FQueuedSamples) + 1);
+    FQueuedSamples[High(FQueuedSamples)] := ASample;
+    FPendingPhase := APhase;
+    FPendingDone := ADoneBytes;
+    FPendingTotal := ATotalBytes;
+    FPendingElapsed := AElapsedSec;
+    FPendingSpeed := ASample.SpeedMBps;
+    FHasProgress := True;
+  finally
+    FLock.Leave;
+  end;
+end;
+
+function TH2TestWorker.TakeProgress(out APhase: TH2TestPhase;
+  out ADoneBytes, ATotalBytes: UInt64; out AElapsedSec, ASpeedMBps: Double;
+  out ASamples: TArray<TH2TestSample>): Boolean;
+begin
+  FLock.Enter;
+  try
+    Result := FHasProgress;
+    APhase := FPendingPhase;
+    ADoneBytes := FPendingDone;
+    ATotalBytes := FPendingTotal;
+    AElapsedSec := FPendingElapsed;
+    ASpeedMBps := FPendingSpeed;
+    ASamples := FQueuedSamples;
+    SetLength(FQueuedSamples, 0);
+    FHasProgress := False;
+  finally
+    FLock.Leave;
+  end;
+end;
+
+procedure TH2TestWorker.Execute;
+begin
+  FResult := RunH2Test(FCfg,
+    procedure(const ASample: TH2TestSample; APhase: TH2TestPhase;
+      ADoneBytes, ATotalBytes: UInt64; AElapsedSec: Double)
+    begin
+      Progress(ASample, APhase, ADoneBytes, ATotalBytes, AElapsedSec);
+    end,
+    function: Boolean
+    begin
+      Result := CancelRequested;
+    end,
+    nil);
+end;
 
 function GetSystemDpiValue: Integer;
 var
@@ -650,6 +916,7 @@ end;
 constructor TMainForm.Create(AOwner: TComponent);
 begin
   inherited CreateNew(AOwner);
+  InitLanguageFromSystem;
   FThemeLight := DetectSystemLightTheme;
   InitPalette;
   LoadThemeStyle(FThemeLight);
@@ -689,36 +956,35 @@ begin
   pnlTop := TPanel.Create(Self);
   pnlTop.Parent := Self;
   pnlTop.Align := alTop;
-  pnlTop.Height := 72;
+  pnlTop.Height := 60;
   pnlTop.BevelOuter := bvNone;
   pnlTop.StyleElements := [];
   pnlTop.Color := FPal.TopBg;
 
-  lblTitle := NewLabel(pnlTop, 'SSD Checker', 22, 10, 18, True, FPal.Text);
+  lblTitle := NewLabel(pnlTop, 'SSD Checker', 22, 14, 18, True, FPal.Text);
   lblTitle.Font.Name := 'Segoe UI Semibold';
   lblMadeBy := NewLabel(pnlTop, 'made by', 158, 22, 9, False, FPal.TextDim);
   lblAuthorLink := NewLabel(pnlTop, 'skatenok', 216, 22, 9, True, FPal.ControllerAccent);
   lblAuthorLink.Font.Style := [fsBold, fsUnderline];
   lblAuthorLink.Cursor := crHandPoint;
   lblAuthorLink.OnClick := lblAuthorLinkClick;
-  lblSubtitle := NewLabel(pnlTop, 'SMART  ·  NAND Flash  ·  TRIM  ·  Бенчмарк  ·  Отчёты', 24, 42, 9, False, FPal.TextDim);
 
-  lblAdmin := NewLabel(pnlTop, '', 1320 - 20 - 430, 26, 9, True, FPal.Meta);
+  lblAdmin := NewLabel(pnlTop, '', 1320 - 20 - 430, 23, 9, True, FPal.Meta);
   lblAdmin.Width := 430;
   lblAdmin.Alignment := taRightJustify;
   lblAdmin.AutoSize := False;
   lblAdmin.Anchors := [akTop, akRight];
 
-  btnRefresh := NewButton(pnlTop, 'Обновить список', 1320 - 20 - 170, 19, 170, 34, btnRefreshClick);
+  btnRefresh := NewButton(pnlTop, 'Обновить список', 1320 - 20 - 170, 13, 170, 34, btnRefreshClick);
   btnRefresh.Anchors := [akTop, akRight];
 
-  btnUpdate := NewButton(pnlTop, 'Обновления', 0, 19, 124, 34, btnUpdateClick);
+  btnUpdate := NewButton(pnlTop, 'Обновления', 0, 13, 124, 34, btnUpdateClick);
   btnUpdate.Anchors := [akTop, akRight];
 
   pnlTheme := TPanel.Create(Self);
   pnlTheme.Parent := pnlTop;
   pnlTheme.Left := 430;
-  pnlTheme.Top := 19;
+  pnlTheme.Top := 13;
   pnlTheme.Width := 196;
   pnlTheme.Height := 34;
   pnlTheme.Anchors := [akTop, akRight];
@@ -727,6 +993,20 @@ begin
   pnlTheme.Color := FPal.SegBg;
   segThemeDark := MakeSegment(pnlTheme, 'Тёмная', 0, 97, segThemeClick, 0);
   segThemeLight := MakeSegment(pnlTheme, 'Светлая', 99, 97, segThemeClick, 1);
+
+  // Переключатель языка интерфейса RU / EN — справа от переключателя темы.
+  pnlLang := TPanel.Create(Self);
+  pnlLang.Parent := pnlTop;
+  pnlLang.Left := 636;
+  pnlLang.Top := 13;
+  pnlLang.Width := 84;
+  pnlLang.Height := 34;
+  pnlLang.Anchors := [akTop, akRight];
+  pnlLang.BevelOuter := bvNone;
+  pnlLang.StyleElements := [];
+  pnlLang.Color := FPal.SegBg;
+  segLangRu := MakeSegment(pnlLang, 'RU', 0, 41, segLangClick, 0);
+  segLangEn := MakeSegment(pnlLang, 'EN', 43, 41, segLangClick, 1);
 
   // Left drive list
   pnlLeft := TPanel.Create(Self);
@@ -740,16 +1020,17 @@ begin
   lblDrives := NewLabel(pnlLeft, 'НАКОПИТЕЛИ', 18, 16, 9, True, FPal.SectionTitle);
   pnlDriveFilter := TPanel.Create(Self);
   pnlDriveFilter.Parent := pnlLeft;
-  pnlDriveFilter.Left := 140;
+  pnlDriveFilter.Left := 116;
   pnlDriveFilter.Top := 10;
   pnlDriveFilter.Width := 178;
   pnlDriveFilter.Height := 28;
   pnlDriveFilter.BevelOuter := bvNone;
   pnlDriveFilter.StyleElements := [];
   pnlDriveFilter.Color := FPal.SegBg;
-  segFilterSsd := MakeSegment(pnlDriveFilter, 'SSD', 0, 58, segFilterClick, 0);
-  segFilterHdd := MakeSegment(pnlDriveFilter, 'HDD', 60, 58, segFilterClick, 1);
-  segFilterAll := MakeSegment(pnlDriveFilter, 'ALL', 120, 58, segFilterClick, 2);
+  segFilterSsd := MakeSegment(pnlDriveFilter, 'SSD', 0, 42, segFilterClick, 0);
+  segFilterFlash := MakeSegment(pnlDriveFilter, 'Flash', 44, 48, segFilterClick, 1);
+  segFilterHdd := MakeSegment(pnlDriveFilter, 'HDD', 94, 42, segFilterClick, 2);
+  segFilterAll := MakeSegment(pnlDriveFilter, 'ALL', 138, 40, segFilterClick, 3);
   lbDrives := TListBox.Create(Self);
   lbDrives.Parent := pnlLeft;
   lbDrives.Left := 0;
@@ -766,7 +1047,7 @@ begin
   lbDrives.OnDrawItem := lbDrivesDrawItem;
   lbDrives.OnClick := lbDrivesClick;
 
-  lblDrivesHint := NewLabel(pnlLeft, 'Для SMART и Flash ID нужны права администратора', 18, 690, 8, False, FPal.HintDim);
+  lblDrivesHint := NewLabel(pnlLeft, 'SMART и Flash ID зависят от контроллера и прав администратора', 18, 690, 8, False, FPal.HintDim);
   lblDrivesHint.Width := 274;
   lblDrivesHint.Height := 44;
   lblDrivesHint.WordWrap := True;
@@ -837,16 +1118,19 @@ begin
   tabHealth := NewTab('SMART');
   tabFlash := NewTab('NAND Flash');
   tabTools := NewTab('Инструменты');
+  tabVolume := NewTab('Проверка объёма');
   tabReport := NewTab('Отчёт');
 
   BuildOverviewTab;
   BuildHealthTab;
   BuildFlashTab;
   BuildToolsTab;
+  BuildVolumeCheckTab;
   BuildReportTab;
   InitCopyMenus;
   ApplyDesignScale;
   UpdateSegmentColors;
+  ApplyLanguage;
 end;
 
 procedure TMainForm.ScaleControlTree(AControl: TControl; AScale: Double);
@@ -967,7 +1251,7 @@ begin
   pnlOvTop.BevelOuter := bvNone;
   pnlOvTop.ParentBackground := True;
 
-  lblScanHint := NewLabel(pnlOvTop, 'SMART · TRIM · HMB · Flash ID (для Flash ID нужны права администратора)', 12, 14, 9, False, FPal.Hint);
+  lblScanHint := NewLabel(pnlOvTop, 'SMART · TRIM · HMB · Flash ID', 12, 14, 9, False, FPal.Hint);
   btnFullScan := TPanel.Create(Self);
   btnFullScan.Parent := pnlOvTop;
   btnFullScan.Caption := 'Полная диагностика';
@@ -1065,6 +1349,9 @@ begin
   lvHealth.Align := alClient;
   lvHealth.AlignWithMargins := True;
   lvHealth.Margins.SetBounds(4, 0, 4, 0);
+  lvHealth.ShowHint := False;
+  lvHealth.OnClick := lvHealthClick;
+
   mmHealthInfo.Top := 1;
   spHealthSplit.Top := 0;
   tabHealth.Realign;
@@ -1168,50 +1455,20 @@ end;
 
 procedure TMainForm.BuildToolsTab;
 begin
-  // Top: TRIM + HMB group boxes
-  pnlToolsTop := TPanel.Create(Self);
-  pnlToolsTop.Parent := tabTools;
-  pnlToolsTop.Align := alTop;
-  pnlToolsTop.Height := 126;
-  pnlToolsTop.BevelOuter := bvNone;
-  pnlToolsTop.ParentBackground := True;
-
-  gbTrim := TGroupBox.Create(Self);
-  gbTrim.Parent := pnlToolsTop;
-  gbTrim.Left := 2;
-  gbTrim.Top := 2;
-  gbTrim.Width := 430;
-  gbTrim.Height := 118;
-  gbTrim.Caption := ' TRIM ';
-  gbTrim.Anchors := [akLeft, akTop];
-
-  lblTrimInfo := NewInfoMemo(gbTrim, 12, 24, 285, 84);
-  lblTrimInfo.Text := 'Нажмите «Проверить TRIM»';
-  lblTrimInfo.Anchors := [akLeft, akTop, akRight];
-  btnTrim := NewButton(gbTrim, 'Проверить TRIM', 308, 42, 112, 34, btnTrimClick);
-  btnTrim.Anchors := [akTop, akRight];
-
-  gbHmb := TGroupBox.Create(Self);
-  gbHmb.Parent := pnlToolsTop;
-  gbHmb.Left := 442;
-  gbHmb.Top := 2;
-  gbHmb.Width := 580;
-  gbHmb.Height := 118;
-  gbHmb.Caption := ' HMB (Host Memory Buffer) ';
-  gbHmb.Anchors := [akLeft, akTop, akRight];
-
-  lblHmbInfo := NewInfoMemo(gbHmb, 12, 24, 430, 84);
-  lblHmbInfo.Text := 'Нажмите «Проверить HMB»';
-  lblHmbInfo.Anchors := [akLeft, akTop, akRight];
-  btnHmb := NewButton(gbHmb, 'Проверить HMB', 458, 42, 112, 34, btnHmbClick);
-  btnHmb.Anchors := [akTop, akRight];
+  // Содержимое вкладки в прокручиваемой области, чтобы новые блоки не сжимали старые.
+  sbTools := TScrollBox.Create(Self);
+  sbTools.Parent := tabTools;
+  sbTools.Align := alClient;
+  sbTools.BorderStyle := bsNone;
+  sbTools.Color := FPal.MainBg;
+  sbTools.StyleElements := [];
+  sbTools.AutoScroll := True;
+  sbTools.HorzScrollBar.Visible := False;
 
   // Benchmark
   gbBench := TGroupBox.Create(Self);
-  gbBench.Parent := tabTools;
-  gbBench.Align := alTop;
-  gbBench.AlignWithMargins := True;
-  gbBench.Margins.SetBounds(2, 2, 2, 6);
+  gbBench.Parent := sbTools;
+  gbBench.Align := alNone;
   gbBench.Height := 252;
   gbBench.Caption := ' Бенчмарк случайного ввода-вывода ';
 
@@ -1269,7 +1526,7 @@ begin
   edtPath.Top := 114;
   edtPath.Width := 480;
   edtPath.Anchors := [akLeft, akTop, akRight];
-  edtPath.Text := GetEnvironmentVariable('TEMP');
+  edtPath.Text := '';
   btnPath := NewButton(gbBench, '…', 626, 112, 36, 28, btnPathClick);
   btnPath.Anchors := [akTop, akRight];
 
@@ -1306,12 +1563,49 @@ begin
   mmBenchRes.Font.Size := 10;
   mmBenchRes.TabStop := False;
 
+  // TRIM + HMB
+  pnlToolsTop := TPanel.Create(Self);
+  pnlToolsTop.Parent := sbTools;
+  pnlToolsTop.Align := alNone;
+  pnlToolsTop.Height := 126;
+  pnlToolsTop.BevelOuter := bvNone;
+  pnlToolsTop.ParentBackground := True;
+
+  gbTrim := TGroupBox.Create(Self);
+  gbTrim.Parent := pnlToolsTop;
+  gbTrim.Left := 2;
+  gbTrim.Top := 2;
+  gbTrim.Width := 430;
+  gbTrim.Height := 118;
+  gbTrim.Caption := ' TRIM ';
+  gbTrim.Anchors := [akLeft, akTop];
+
+  lblTrimInfo := NewInfoMemo(gbTrim, 12, 24, 285, 84);
+  lblTrimInfo.Text := 'Нажмите «Проверить TRIM»';
+  lblTrimInfo.Anchors := [akLeft, akTop, akRight];
+  btnTrim := NewButton(gbTrim, 'Проверить TRIM', 308, 42, 112, 34, btnTrimClick);
+  btnTrim.Anchors := [akTop, akRight];
+
+  gbHmb := TGroupBox.Create(Self);
+  gbHmb.Parent := pnlToolsTop;
+  gbHmb.Left := 442;
+  gbHmb.Top := 2;
+  gbHmb.Width := 580;
+  gbHmb.Height := 118;
+  gbHmb.Caption := ' HMB (Host Memory Buffer) ';
+  gbHmb.Anchors := [akLeft, akTop, akRight];
+
+  lblHmbInfo := NewInfoMemo(gbHmb, 12, 24, 430, 84);
+  lblHmbInfo.Text := 'Нажмите «Проверить HMB»';
+  lblHmbInfo.Anchors := [akLeft, akTop, akRight];
+  btnHmb := NewButton(gbHmb, 'Проверить HMB', 458, 42, 112, 34, btnHmbClick);
+  btnHmb.Anchors := [akTop, akRight];
+
   // Dangerous operations
   gbDanger := TGroupBox.Create(Self);
-  gbDanger.Parent := tabTools;
-  gbDanger.Align := alClient;
-  gbDanger.AlignWithMargins := True;
-  gbDanger.Margins.SetBounds(2, 0, 2, 2);
+  gbDanger.Parent := sbTools;
+  gbDanger.Align := alNone;
+  gbDanger.Height := 170;
   gbDanger.Caption := ' Опасные операции ';
 
   lblDanger := NewLabel(gbDanger,
@@ -1328,6 +1622,109 @@ begin
 
   btnSecureErase := NewButton(gbDanger, 'Secure Erase (NVMe)…', 16, 96, 220, 36, btnSecureEraseClick);
   lblEraseInfo := NewLabel(gbDanger, 'Требуются права администратора', 252, 105, 9, False, FPal.Meta);
+end;
+
+procedure TMainForm.BuildVolumeCheckTab;
+begin
+  // Отдельная вкладка «Проверка объёма»: линейная запись и проверка данных.
+  gbHTest := TGroupBox.Create(Self);
+  gbHTest.Parent := tabVolume;
+  gbHTest.Align := alNone;
+  gbHTest.Height := 470;
+  gbHTest.Caption := ' Линейная запись и проверка всего объёма (аналог h2testw) ';
+
+  lblHtPath := NewLabel(gbHTest, 'Папка:', 16, 27, 9);
+  edtHtPath := TEdit.Create(Self);
+  edtHtPath.Parent := gbHTest;
+  edtHtPath.Left := 76;
+  edtHtPath.Top := 22;
+  edtHtPath.Width := 600;
+  edtHtPath.Anchors := [akLeft, akTop, akRight];
+  edtHtPath.Text := '';
+  edtHtPath.OnChange := edtHtPathChange;
+  btnHtPath := NewButton(gbHTest, '…', 700, 20, 36, 28, btnHtPathClick);
+  btnHtPath.Anchors := [akTop, akRight];
+
+  lblHtFree := NewLabel(gbHTest, 'Свободно: …', 16, 58, 9, False, FPal.Hint);
+  lblHtFree.AutoSize := False;
+  lblHtFree.Width := 240;
+  lblHtLimit := NewLabel(gbHTest, 'Лимит, МБ (0 — всё свободное):', 270, 58, 9, False, FPal.Hint);
+  edtHtLimit := TEdit.Create(Self);
+  edtHtLimit.Parent := gbHTest;
+  edtHtLimit.Left := 520;
+  edtHtLimit.Top := 53;
+  edtHtLimit.Width := 64;
+  edtHtLimit.Text := '0';
+
+  btnHtStart := NewButton(gbHTest, 'Записать и проверить', 16, 82, 190, 34, btnHtStartClick);
+  btnHtCancel := NewButton(gbHTest, 'Отмена', 214, 82, 100, 34, btnHtCancelClick);
+  btnHtCancel.Enabled := False;
+  btnHtDelete := NewButton(gbHTest, 'Удалить тестовые файлы', 322, 82, 190, 34, btnHtDeleteClick);
+
+  lblHtStatus := NewLabel(gbHTest, 'Готово', 0, 90, 9, False, FPal.Hint);
+  lblHtStatus.AutoSize := False;
+  lblHtStatus.Width := 220;
+  lblHtStatus.Anchors := [akTop, akRight];
+  lblHtStatus.Left := 720 - 220;
+
+  pbHt := TProgressBar.Create(Self);
+  pbHt.Parent := gbHTest;
+  pbHt.Left := 16;
+  pbHt.Top := 122;
+  pbHt.Width := 800;
+  pbHt.Height := 16;
+  pbHt.Anchors := [akLeft, akTop, akRight];
+
+  pbHtGraph := TPaintBox.Create(Self);
+  pbHtGraph.Parent := gbHTest;
+  pbHtGraph.Left := 16;
+  pbHtGraph.Top := 146;
+  pbHtGraph.Width := 800;
+  pbHtGraph.Height := 220;
+  pbHtGraph.Anchors := [akLeft, akTop, akRight];
+  pbHtGraph.Font.Name := 'Segoe UI';
+  pbHtGraph.Font.Size := 8;
+  pbHtGraph.OnPaint := HtGraphPaint;
+  pbHtGraph.OnClick := HtGraphClick;
+  pbHtGraph.Cursor := crHandPoint;
+  pbHtGraph.ShowHint := True;
+  pbHtGraph.Hint := 'Нажмите, чтобы открыть график на весь экран. Правая кнопка — сохранить.';
+
+  FHtGraphMenu := TPopupMenu.Create(Self);
+  miHtGraphOpen := TMenuItem.Create(FHtGraphMenu);
+  miHtGraphOpen.Caption := 'Открыть на весь экран';
+  miHtGraphOpen.OnClick := HtGraphMenuOpenClick;
+  FHtGraphMenu.Items.Add(miHtGraphOpen);
+  miHtGraphSave := TMenuItem.Create(FHtGraphMenu);
+  miHtGraphSave.Caption := 'Сохранить график как PNG…';
+  miHtGraphSave.OnClick := HtGraphMenuSaveClick;
+  FHtGraphMenu.Items.Add(miHtGraphSave);
+  pbHtGraph.PopupMenu := FHtGraphMenu;
+
+  mmHtRes := TMemo.Create(Self);
+  mmHtRes.Parent := gbHTest;
+  mmHtRes.Left := 16;
+  mmHtRes.Top := 374;
+  mmHtRes.Width := 800;
+  mmHtRes.Height := 86;
+  mmHtRes.Anchors := [akLeft, akTop, akRight];
+  mmHtRes.ReadOnly := True;
+  mmHtRes.ScrollBars := ssVertical;
+  mmHtRes.WordWrap := True;
+  mmHtRes.BorderStyle := bsNone;
+  mmHtRes.Font.Name := 'Consolas';
+  mmHtRes.Font.Size := 10;
+  mmHtRes.TabStop := False;
+
+  FHtTimer := TTimer.Create(Self);
+  FHtTimer.Enabled := False;
+  FHtTimer.Interval := 200;
+  FHtTimer.OnTimer := HtTimerTick;
+  FHtZoomL := 0;
+  FHtZoomR := 1;
+
+  UpdateHtFreeSpace;
+  UpdateHtDeleteButton;
 end;
 
 procedure TMainForm.BuildReportTab;
@@ -1519,11 +1916,16 @@ begin
     pnlDriveFilter.Color := FPal.SegBg;
   if pnlTheme <> nil then
     pnlTheme.Color := FPal.SegBg;
+  if pnlLang <> nil then
+    pnlLang.Color := FPal.SegBg;
   StyleSeg(segFilterSsd, FDriveFilter = 0);
-  StyleSeg(segFilterHdd, FDriveFilter = 1);
-  StyleSeg(segFilterAll, FDriveFilter = 2);
+  StyleSeg(segFilterFlash, FDriveFilter = 1);
+  StyleSeg(segFilterHdd, FDriveFilter = 2);
+  StyleSeg(segFilterAll, FDriveFilter = 3);
   StyleSeg(segThemeDark, not FThemeLight);
   StyleSeg(segThemeLight, FThemeLight);
+  StyleSeg(segLangRu, not IsEnglishUi);
+  StyleSeg(segLangEn, IsEnglishUi);
 end;
 
 procedure TMainForm.ApplyThemeColors;
@@ -1537,16 +1939,17 @@ begin
   lblMadeBy.Font.Color := FPal.TextDim;
   lblAuthorLink.StyleElements := [];
   lblAuthorLink.Font.Color := FPal.ControllerAccent;
-  lblSubtitle.StyleElements := [];
-  lblSubtitle.Font.Color := FPal.TextDim;
   lblAdmin.StyleElements := [];
   if IsUserAnAdmin then
     lblAdmin.Font.Color := FPal.AdminOk
   else
     lblAdmin.Font.Color := FPal.AdminWarn;
   pnlLeft.Color := FPal.LeftBg;
-  lblDrives.StyleElements := [];
-  lblDrives.Font.Color := FPal.SectionTitle;
+  if lblDrives <> nil then
+  begin
+    lblDrives.StyleElements := [];
+    lblDrives.Font.Color := FPal.SectionTitle;
+  end;
   lbDrives.Color := FPal.LeftBg;
   lblDrivesHint.StyleElements := [];
   lblDrivesHint.Font.Color := FPal.HintDim;
@@ -1557,6 +1960,33 @@ begin
   lblMeta.StyleElements := [];
   lblMeta.Font.Color := FPal.Meta;
   pnlTabs.Color := FPal.MainBg;
+  if sbTools <> nil then
+  begin
+    sbTools.Color := FPal.MainBg;
+    sbTools.StyleElements := [];
+    // TScrollBoxStyleHook кэширует цвет кисти при создании окна, поэтому
+    // после смены темы пересоздаём окно, чтобы фон вкладки «Инструменты»
+    // соответствовал выбранной теме.
+    if sbTools.HandleAllocated then
+      sbTools.RecreateWnd;
+  end;
+  if lblHtFree <> nil then
+  begin
+    lblHtFree.StyleElements := [];
+    lblHtFree.Font.Color := FPal.Hint;
+  end;
+  if lblHtLimit <> nil then
+  begin
+    lblHtLimit.StyleElements := [];
+    lblHtLimit.Font.Color := FPal.Hint;
+  end;
+  if lblHtStatus <> nil then
+  begin
+    lblHtStatus.StyleElements := [];
+    lblHtStatus.Font.Color := FPal.Hint;
+  end;
+  if pbHtGraph <> nil then
+    pbHtGraph.Invalidate;
   lblScanHint.StyleElements := [];
   lblScanHint.Font.Color := FPal.Hint;
   lblHealthHint.StyleElements := [];
@@ -1684,6 +2114,254 @@ begin
   ApplyTheme(TComponent(Sender).Tag = 1);
 end;
 
+procedure TMainForm.segLangClick(Sender: TObject);
+var
+  NewLang: TUiLanguage;
+begin
+  if TComponent(Sender).Tag = 1 then
+    NewLang := ulEnglish
+  else
+    NewLang := ulRussian;
+  if CurrentUiLanguage = NewLang then
+    Exit;
+  CurrentUiLanguage := NewLang;
+  SaveLanguageChoice(NewLang);
+  ApplyLanguage;
+end;
+
+procedure TMainForm.ApplyLanguage;
+var
+  D: TDriveInfo;
+  Opt: TCollectOptions;
+  NewSnap: TDriveSnapshot;
+  Idx: Integer;
+begin
+  if (btnRefresh = nil) or (tabOverview = nil) then
+    Exit;
+
+  btnRefresh.Caption := Localize('Обновить список', 'Refresh list');
+  btnUpdate.Caption := Localize('Обновления', 'Updates');
+  segThemeDark.Caption := Localize('Тёмная', 'Dark');
+  segThemeLight.Caption := Localize('Светлая', 'Light');
+  lblDrives.Caption := Localize('НАКОПИТЕЛИ', 'DRIVES');
+
+  if IsUserAnAdmin then
+  begin
+    lblAdmin.Caption := Localize('● Режим администратора', '● Administrator mode');
+    lblDrivesHint.Caption := Localize(
+      'Режим администратора активен. SMART и Flash ID доступны не на всех USB-контроллерах.',
+      'Administrator mode is active. SMART and Flash ID are not available on every USB controller.');
+    lblScanHint.Caption := Localize(
+      'SMART · TRIM · HMB · Flash ID',
+      'SMART · TRIM · HMB · Flash ID');
+  end
+  else
+  begin
+    lblAdmin.Caption := Localize('● Нужны права администратора', '● Administrator rights required');
+    lblDrivesHint.Caption := Localize(
+      'Для SMART и Flash ID нужны права администратора',
+      'Administrator rights are required for SMART and Flash ID');
+    lblScanHint.Caption := Localize(
+      'SMART · TRIM · HMB · Flash ID (для Flash ID нужны права администратора)',
+      'SMART · TRIM · HMB · Flash ID (Flash ID requires administrator rights)');
+  end;
+
+  // Вкладки
+  tabOverview.Caption := Localize('Обзор', 'Overview');
+  tabHealth.Caption := 'SMART';
+  tabFlash.Caption := 'NAND Flash';
+  tabTools.Caption := Localize('Инструменты', 'Tools');
+  tabVolume.Caption := Localize('Проверка объёма', 'Volume Check');
+  tabReport.Caption := Localize('Отчёт', 'Report');
+
+  // Обзор
+  if lvOverview.Columns.Count >= 2 then
+  begin
+    lvOverview.Columns[0].Caption := Localize('Параметр', 'Parameter');
+    lvOverview.Columns[1].Caption := Localize('Значение', 'Value');
+  end;
+  if miOverviewCopyRow <> nil then
+    miOverviewCopyRow.Caption := Localize('Копировать строку', 'Copy row');
+  if miOverviewCopyValue <> nil then
+    miOverviewCopyValue.Caption := Localize('Копировать значение', 'Copy value');
+  if miOverviewCopyAll <> nil then
+    miOverviewCopyAll.Caption := Localize('Копировать всё', 'Copy all');
+  if btnFullScan <> nil then
+    btnFullScan.Caption := Localize('Полная диагностика', 'Full diagnostics');
+
+  // SMART
+  lblHealthHint.Caption := Localize(
+    'SMART-атрибуты ATA или показатели NVMe SMART/Health',
+    'ATA SMART attributes or NVMe SMART/Health indicators');
+  btnHealthRefresh.Caption := Localize('Обновить SMART', 'Refresh SMART');
+  if lvHealth.Columns.Count >= 5 then
+  begin
+    lvHealth.Columns[0].Caption := 'ID';
+    lvHealth.Columns[1].Caption := Localize('Атрибут', 'Attribute');
+    lvHealth.Columns[2].Caption := Localize('Raw / Значение', 'Raw / Value');
+    lvHealth.Columns[3].Caption := 'V / W / T';
+    lvHealth.Columns[4].Caption := Localize('Статус', 'Status');
+  end;
+
+  // NAND Flash
+  lblForcePrompt.Caption := Localize('Семейство контроллера:', 'Controller family:');
+  if cbController.Items.Count > 0 then
+  begin
+    // При смене Items[0] VCL может сбросить выбранный пункт — сохраняем его.
+    Idx := cbController.ItemIndex;
+    cbController.Items[0] := Localize('Авто (определить автоматически)',
+      'Auto (detect automatically)');
+    if (Idx >= 0) and (Idx < cbController.Items.Count) then
+      cbController.ItemIndex := Idx;
+  end;
+  cbController.Hint := Localize(
+    'Семейство контроллера для чтения Flash ID. Обычно оставляйте «Авто»; ' +
+    'выберите вручную, если автоопределение не сработало.',
+    'Controller family for reading Flash ID. Usually keep "Auto"; ' +
+    'select it manually if auto-detection did not work.');
+  btnFlash.Caption := Localize('Читать Flash ID', 'Read Flash ID');
+  lblForceNote.Caption := Localize(
+    'Если автоопределение не сработало, выберите семейство контроллера вручную.',
+    'If auto-detection failed, select the controller family manually.');
+  if lvBanks.Columns.Count >= 3 then
+  begin
+    lvBanks.Columns[0].Caption := 'Bank';
+    lvBanks.Columns[1].Caption := 'Flash ID';
+    lvBanks.Columns[2].Caption := Localize('Расшифровка', 'Decode');
+  end;
+
+  // Инструменты
+  gbBench.Caption := Localize(' Бенчмарк случайного ввода-вывода ', ' Random I/O benchmark ');
+  rbBenchRead.Caption := Localize(
+    'Чтение с диска (только чтение, безопасно)',
+    'Read from disk (read-only, safe)');
+  rbBenchFile.Caption := Localize(
+    'Чтение + запись в тестовый файл (файл создаётся во временной папке и удаляется)',
+    'Read + write to a test file (created in a temp folder and deleted)');
+  lblBlock.Caption := Localize('Блок, байт:', 'Block, bytes:');
+  lblQueue.Caption := Localize('Очередь:', 'Queue:');
+  lblSec.Caption := Localize('Секунд:', 'Seconds:');
+  lblSize.Caption := Localize('Область, МБ:', 'Area, MB:');
+  lblPath.Caption := Localize('Папка для файла:', 'Folder for file:');
+  btnBenchStart.Caption := Localize('Запустить', 'Start');
+  btnBenchCancel.Caption := Localize('Отмена', 'Cancel');
+  if btnBenchStart.Enabled then
+    lblBenchStatus.Caption := Localize('Готово', 'Ready');
+  lblTrimInfo.Text := Localize('Нажмите «Проверить TRIM»', 'Click "Test TRIM"');
+  btnTrim.Caption := Localize('Проверить TRIM', 'Test TRIM');
+  lblHmbInfo.Text := Localize('Нажмите «Проверить HMB»', 'Click "Test HMB"');
+  btnHmb.Caption := Localize('Проверить HMB', 'Test HMB');
+  gbDanger.Caption := Localize(' Опасные операции ', ' Dangerous operations ');
+  lblDanger.Caption := Localize(
+    'Secure Erase (NVMe Format NVM) уничтожает ВСЕ данные на накопителе без возможности восстановления. ' +
+    'Команда отправляется только для NVMe и только после двойного подтверждения. ' +
+    'Убедитесь, что выбрана правильная модель и сделана резервная копия.',
+    'Secure Erase (NVMe Format NVM) destroys ALL data on the drive with no recovery. ' +
+    'The command is sent only for NVMe and only after double confirmation. ' +
+    'Make sure the correct model is selected and a backup exists.');
+  btnSecureErase.Caption := 'Secure Erase (NVMe)…';
+
+  // Проверка объёма
+  gbHTest.Caption := Localize(
+    ' Линейная запись и проверка всего объёма (аналог h2testw) ',
+    ' Sequential write and full-volume verification (h2testw-like) ');
+  lblHtPath.Caption := Localize('Папка:', 'Folder:');
+  lblHtLimit.Caption := Localize('Лимит, МБ (0 — всё свободное):', 'Limit, MB (0 — all free space):');
+  btnHtStart.Caption := Localize('Записать и проверить', 'Write and verify');
+  btnHtCancel.Caption := Localize('Отмена', 'Cancel');
+  btnHtDelete.Caption := Localize('Удалить тестовые файлы', 'Delete test files');
+  if (not FHtRunning) and (mmHtRes.Text = '') then
+    lblHtStatus.Caption := Localize('Готово', 'Ready');
+  if pbHtGraph <> nil then
+    pbHtGraph.Hint := Localize(
+      'Нажмите, чтобы открыть график на весь экран. Правая кнопка — сохранить.',
+      'Click to open the chart full screen. Right-click to save.');
+  if miHtGraphOpen <> nil then
+    miHtGraphOpen.Caption := Localize('Открыть на весь экран', 'Open full screen');
+  if miHtGraphSave <> nil then
+    miHtGraphSave.Caption := Localize('Сохранить график как PNG…', 'Save chart as PNG…');
+
+  // Отчёт
+  lblReportHint.Caption := Localize(
+    'Отчёт объединяет состояние здоровья, SMART/Health, TRIM, HMB и расшифровку NAND Flash в один файл. ' +
+    'Если полная диагностика ещё не выполнялась, она будет запущена автоматически перед сохранением.',
+    'The report combines health status, SMART/Health, TRIM, HMB and NAND Flash decoding into one file. ' +
+    'If full diagnostics has not been run yet, it will start automatically before saving.');
+  btnSaveHtml.Caption := Localize('Сохранить HTML', 'Save HTML');
+  btnSaveJson.Caption := Localize('Сохранить JSON', 'Save JSON');
+  btnSaveMd.Caption := Localize('Сохранить Markdown', 'Save Markdown');
+
+  // Контекстные меню
+  if miTableCopyRow <> nil then
+    miTableCopyRow.Caption := Localize('Копировать строку', 'Copy row');
+  if miTableCopyAll <> nil then
+    miTableCopyAll.Caption := Localize('Копировать всё', 'Copy all');
+  if miMemoCopy <> nil then
+    miMemoCopy.Caption := Localize('Копировать', 'Copy');
+  if miMemoCopyAll <> nil then
+    miMemoCopyAll.Caption := Localize('Копировать всё', 'Copy all');
+
+  // Если сейчас нет активной операции, пересобираем снимок текущего диска:
+  // так все сохранённые тексты (SMART, Identify, Flash, паспорт USB) получают
+  // формулировки на только что выбранном языке.
+  if (FSnapshot <> nil) and (not FBusy) and (not FHtRunning) and (not FUpdateBusy) and
+    (lbDrives.ItemIndex >= 0) and (lbDrives.ItemIndex <= High(FDrives)) then
+  begin
+    D := FDrives[lbDrives.ItemIndex];
+    Opt := DefaultCollectOptions;
+    Opt.DoFlash := FSnapshot.Flash.Attempted;
+    Screen.Cursor := crHourGlass;
+    try
+      try
+        NewSnap := CollectSnapshot(D, FDb, Opt);
+        NewSnap.Info := D;
+        FCurrentCacheKey := ClipCacheKey(D);
+        SetSnapshot(NewSnap);
+      except
+        // Если переопрос диска не удался, оставляем прежний снимок и просто
+        // обновляем интерфейсные подписи на новом языке.
+      end;
+    finally
+      Screen.Cursor := crDefault;
+    end;
+  end;
+
+  if FSnapshot <> nil then
+  begin
+    UpdateAll;
+    UpdateHtFreeSpace;
+    UpdateHtDeleteButton;
+    if (not FBusy) and (not FHtRunning) and (not FUpdateBusy) then
+      sbStatus.SimpleText := Localize('Выбран накопитель: ', 'Selected drive: ') +
+        FSnapshot.Info.Model;
+  end
+  else
+  begin
+    lblModel.Caption := Localize('Накопитель не выбран', 'No drive selected');
+    lblMeta.Caption := '';
+    lblBadgeText.Caption := Localize('Нет данных', 'No data');
+    lblOverviewController.Caption := Localize('Контроллер: нет данных', 'Controller: no data');
+    lblController.Caption := Localize('Контроллер: не определён', 'Controller: not determined');
+    lblReportPath.Caption := '';
+    mmSummary.Text := '';
+    mmHealthInfo.Text := '';
+    mmFlash.Text := '';
+    if IsUserAnAdmin then
+      lblEraseInfo.Caption := Localize('Только для NVMe.', 'NVMe only.')
+    else
+      lblEraseInfo.Caption := Localize('Требуются права администратора',
+        'Administrator rights are required');
+    if (not FBusy) and (not FHtRunning) and (not FUpdateBusy) then
+      sbStatus.SimpleText := Localize('Готово', 'Ready');
+  end;
+  if pbHtGraph <> nil then
+    pbHtGraph.Invalidate;
+  lbDrives.Invalidate;
+  UpdateSegmentColors;
+  if FShownInit then
+    FixLayout;
+end;
+
 { ---------------------------------------------------------------------------
   Lifecycle
   --------------------------------------------------------------------------- }
@@ -1702,25 +2380,35 @@ begin
     end;
 
   if not FDb.LoadDefault then
-    sbStatus.SimpleText := 'База NAND не загружена: ' + FDb.ErrorMessage;
+    sbStatus.SimpleText := Localize('База NAND не загружена: ', 'NAND database not loaded: ') + FDb.ErrorMessage;
 
   if IsUserAnAdmin then
   begin
-    lblAdmin.Caption := '● Режим администратора';
+    lblAdmin.Caption := Localize('● Режим администратора', '● Administrator mode');
     lblAdmin.StyleElements := [];
     lblAdmin.Font.Color := FPal.AdminOk;
   end
   else
   begin
-    lblAdmin.Caption := '● Нужны права администратора';
+    lblAdmin.Caption := Localize('● Нужны права администратора', '● Administrator rights required');
     lblAdmin.StyleElements := [];
     lblAdmin.Font.Color := FPal.AdminWarn;
   end;
+  ApplyLanguage;
   RefreshDrives;
 end;
 
 procedure TMainForm.FormDestroy(Sender: TObject);
 begin
+  if FHtTimer <> nil then
+    FHtTimer.Enabled := False;
+  if FHtWorker <> nil then
+  begin
+    if FHtWorker is TH2TestWorker then
+      TH2TestWorker(FHtWorker).RequestCancel;
+    FHtWorker.WaitFor;
+    FreeAndNil(FHtWorker);
+  end;
   if FUpdateThread <> nil then
   begin
     FUpdateThread.Terminate;
@@ -1886,6 +2574,7 @@ procedure TMainForm.FixLayout;
 var
   AdminLeft, AdminWidth: Integer;
   Available, MinSide: Integer;
+  ToolsY, ToolsW, ScrollBarW: Integer;
 begin
   if (pnlTop = nil) or (pnlFlashTop = nil) or (lbDrives = nil) then
     Exit;
@@ -1923,16 +2612,18 @@ begin
   lblDrivesHint.Width := pnlLeft.ClientWidth - PX(36);
   lbDrives.Height := lblDrivesHint.Top - PX(8) - lbDrives.Top;
 
-  // Заголовок: левая группа (название/автор) не должна пересекаться с темой
+  // Заголовок: подпись «made by ...» выравниваем по базовой линии названия.
   lblMadeBy.Left := lblTitle.Left + lblTitle.Width + PX(14);
-  lblMadeBy.Top := lblTitle.Top + (lblTitle.Height - lblMadeBy.Height) div 2 + PX(1);
+  lblMadeBy.Top := lblTitle.Top + lblTitle.Height - lblMadeBy.Height - PX(6);
   lblAuthorLink.Left := lblMadeBy.Left + lblMadeBy.Width + PX(5);
   lblAuthorLink.Top := lblMadeBy.Top;
 
   // Right-anchored controls need explicit positions after the form has its real size
   btnRefresh.Left := pnlTop.ClientWidth - btnRefresh.Width - PX(20);
   btnUpdate.Left := btnRefresh.Left - btnUpdate.Width - PX(14);
-  pnlTheme.Left := btnUpdate.Left - pnlTheme.Width - PX(14);
+  // Порядок справа налево: Refresh, Update, RU/EN, Theme.
+  pnlLang.Left := btnUpdate.Left - pnlLang.Width - PX(14);
+  pnlTheme.Left := pnlLang.Left - pnlTheme.Width - PX(10);
   lblBadge.Left := pnlDrive.ClientWidth - lblBadge.Width - PX(26);
 
   // Статус администратора сжимается под свободное место между автором и темой
@@ -1977,6 +2668,48 @@ begin
     lvBanks.Columns[2].Width := Max(PX(160), lvBanks.ClientWidth - lvBanks.Columns[0].Width -
       lvBanks.Columns[1].Width - PX(28));
 
+  // Явная раскладка блоков вкладки «Инструменты» внутри прокручиваемой области:
+  // бенчмарк случайного I/O -> TRIM/HMB -> опасные операции.
+  if (sbTools <> nil) and (gbBench <> nil) and
+     (pnlToolsTop <> nil) and (gbDanger <> nil) then
+  begin
+    ScrollBarW := GetSystemMetrics(SM_CXVSCROLL);
+    ToolsW := sbTools.Width - ScrollBarW - PX(4);
+    if ToolsW < PX(300) then
+      ToolsW := PX(300);
+    ToolsY := PX(2);
+
+    gbBench.Left := PX(2);
+    gbBench.Top := ToolsY;
+    gbBench.Width := ToolsW;
+    gbBench.Height := PX(252);
+    Inc(ToolsY, gbBench.Height + PX(6));
+
+    pnlToolsTop.Left := PX(2);
+    pnlToolsTop.Top := ToolsY;
+    pnlToolsTop.Width := ToolsW;
+    pnlToolsTop.Height := PX(126);
+    Inc(ToolsY, pnlToolsTop.Height + PX(4));
+
+    gbDanger.Left := PX(2);
+    gbDanger.Top := ToolsY;
+    gbDanger.Width := ToolsW;
+    gbDanger.Height := PX(170);
+    Inc(ToolsY, gbDanger.Height + PX(6));
+
+    sbTools.VertScrollBar.Range := ToolsY;
+    sbTools.VertScrollBar.Visible := ToolsY > sbTools.ClientHeight;
+  end;
+
+  // Отдельная вкладка «Проверка объёма».
+  if (tabVolume <> nil) and (gbHTest <> nil) then
+  begin
+    gbHTest.Left := PX(4);
+    gbHTest.Top := PX(4);
+    gbHTest.Width := Max(PX(300), tabVolume.ClientWidth - PX(8));
+    gbHTest.Height := PX(470);
+  end;
+
   gbHmb.Width := pnlToolsTop.ClientWidth - gbHmb.Left - PX(2);
   btnTrim.Left := gbTrim.ClientWidth - btnTrim.Width - PX(10);
   lblTrimInfo.Width := btnTrim.Left - PX(12) - PX(8);
@@ -1988,6 +2721,14 @@ begin
   lblBenchStatus.Left := gbBench.ClientWidth - lblBenchStatus.Width - PX(16);
   pbBench.Width := lblBenchStatus.Left - pbBench.Left - PX(12);
   mmBenchRes.Width := gbBench.ClientWidth - PX(32);
+
+  // H2Test-режим: поля и график подстраиваются под ширину вкладки.
+  btnHtPath.Left := gbHTest.ClientWidth - btnHtPath.Width - PX(16);
+  edtHtPath.Width := btnHtPath.Left - edtHtPath.Left - PX(8);
+  lblHtStatus.Left := gbHTest.ClientWidth - lblHtStatus.Width - PX(16);
+  pbHt.Width := gbHTest.ClientWidth - PX(32);
+  pbHtGraph.Width := gbHTest.ClientWidth - PX(32);
+  mmHtRes.Width := gbHTest.ClientWidth - PX(32);
 
   lblDanger.Width := gbDanger.ClientWidth - PX(32);
   mmReportPreview.Width := tabReport.ClientWidth - PX(32);
@@ -2003,7 +2744,9 @@ function DriveMatchesFilter(const D: TDriveInfo; AFilter: Integer): Boolean;
 begin
   case AFilter of
     0: Result := D.IsSsd;
-    1: Result := (not D.IsSsd) and (D.MediaType = 'HDD');
+    1: Result := D.IsFlash or D.IsMemoryCard;
+    2: Result := (not D.IsSsd) and (not D.IsFlash) and (not D.IsMemoryCard) and
+      (D.MediaType = 'HDD');
   else
     Result := True;
   end;
@@ -2038,11 +2781,13 @@ begin
   begin
     SetSnapshot(nil);
     UpdateAll;
+    ApplySelectedDrivePaths;
     case FDriveFilter of
-      0: lblModel.Caption := 'Нет SSD';
-      1: lblModel.Caption := 'Нет HDD';
+      0: lblModel.Caption := Localize('Нет SSD', 'No SSD');
+      1: lblModel.Caption := Localize('Нет Flash-накопителей', 'No flash drives');
+      2: lblModel.Caption := Localize('Нет HDD', 'No HDD');
     else
-      lblModel.Caption := 'Накопители не найдены';
+      lblModel.Caption := Localize('Накопители не найдены', 'No drives found');
     end;
     lblMeta.Caption := '';
     sbStatus.SimpleText := lblModel.Caption;
@@ -2145,6 +2890,7 @@ begin
   Result.Smart := ASrc.Smart;
   Result.NvmeHealth := ASrc.NvmeHealth;
   Result.Flash := ASrc.Flash;
+  Result.UsbPassport := ASrc.UsbPassport;
   Result.Trim := ASrc.Trim;
   Result.Hmb := ASrc.Hmb;
   Result.CollectedAt := ASrc.CollectedAt;
@@ -2205,6 +2951,44 @@ begin
     CacheSnapshot(FSnapshot);
 end;
 
+procedure TMainForm.ApplySelectedDrivePaths;
+var
+  Root, Folder: string;
+begin
+  if (edtPath = nil) or (edtHtPath = nil) then
+    Exit;
+  Root := '';
+  if FSnapshot <> nil then
+    Root := VolumeRootForDisk(FSnapshot.Info.Index);
+  if Root <> '' then
+  begin
+    // По умолчанию используем отдельную папку на выбранном томе,
+    // чтобы не писать тестовые файлы прямо в корень диска.
+    Folder := IncludeTrailingPathDelimiter(Root) + 'temp_test_disk';
+    if not DirectoryExists(Folder) then
+      if not ForceDirectories(Folder) then
+        Folder := '';
+    if (Folder = '') and DirectoryExists(Root) then
+      Folder := Root;
+    edtPath.Text := Folder;
+    edtHtPath.Text := Folder;
+    if (lblHtStatus <> nil) and
+      ((lblHtStatus.Caption = 'Нет доступного тома') or
+       (lblHtStatus.Caption = 'No accessible volume')) then
+      lblHtStatus.Caption := Localize('Готово', 'Ready');
+  end
+  else
+  begin
+    // У выбранного диска нет смонтированного тома с буквой — не подменяем путь чужим диском.
+    edtPath.Text := '';
+    edtHtPath.Text := '';
+    if lblHtStatus <> nil then
+      lblHtStatus.Caption := Localize('Нет доступного тома', 'No accessible volume');
+  end;
+  UpdateHtFreeSpace;
+  UpdateHtDeleteButton;
+end;
+
 procedure TMainForm.SelectDrive(AItemIndex: Integer);
 var
   Opt: TCollectOptions;
@@ -2245,10 +3029,13 @@ begin
     FCurrentCacheKey := Key;
     SetSnapshot(NewSnap);
     UpdateAll;
+    ApplySelectedDrivePaths;
     if FromCache then
-      sbStatus.SimpleText := 'Выбран накопитель: ' + FSnapshot.Info.Model + ' (данные из кэша)'
+      sbStatus.SimpleText := Localize('Выбран накопитель: ', 'Selected drive: ') +
+        FSnapshot.Info.Model + Localize(' (данные из кэша)', ' (cached data)')
     else
-      sbStatus.SimpleText := 'Выбран накопитель: ' + FSnapshot.Info.Model;
+      sbStatus.SimpleText := Localize('Выбран накопитель: ', 'Selected drive: ') +
+        FSnapshot.Info.Model;
   finally
     Screen.Cursor := crDefault;
   end;
@@ -2273,15 +3060,15 @@ var
 begin
   if FSnapshot = nil then
   begin
-    lblModel.Caption := 'Накопитель не выбран';
+    lblModel.Caption := Localize('Накопитель не выбран', 'No drive selected');
     lblMeta.Caption := '';
-    lblBadgeText.Caption := 'Нет данных';
+    lblBadgeText.Caption := Localize('Нет данных', 'No data');
     lblBadge.Color := RGB(90, 100, 115);
     Exit;
   end;
   lblModel.Caption := FSnapshot.Info.Model;
   lblMeta.Caption := Trim(FSnapshot.Info.BusName + '  ·  ' + FSnapshot.Info.MediaType + '  ·  ' +
-    FormatBytes(FSnapshot.Info.SizeBytes) + '  ·  прошивка ' + FSnapshot.Info.Firmware +
+    FormatBytes(FSnapshot.Info.SizeBytes) + '  ·  ' + Localize('прошивка ', 'firmware ') + FSnapshot.Info.Firmware +
     IfThen(FSnapshot.Info.Serial <> '', '  ·  S/N ' + FSnapshot.Info.Serial, ''));
   case FSnapshot.OverallHealth of
     hlGood: Color := RGB(34, 170, 100);
@@ -2321,13 +3108,69 @@ begin
   else
     mmSummary.Text := '';
   if FSnapshot = nil then
-    lblOverviewController.Caption := 'Контроллер: нет данных'
+    lblOverviewController.Caption := Localize('Контроллер: нет данных', 'Controller: no data')
   else if (FSnapshot.Flash.Attempted) and (FSnapshot.Flash.ControllerName <> '') then
-    lblOverviewController.Caption := 'Контроллер: ' + FSnapshot.Flash.ControllerName
+    lblOverviewController.Caption := Localize('Контроллер: ', 'Controller: ') + FSnapshot.Flash.ControllerName
   else if FSnapshot.Flash.Attempted then
-    lblOverviewController.Caption := 'Контроллер: не определён'
+    lblOverviewController.Caption := Localize('Контроллер: не определён', 'Controller: not determined')
   else
-    lblOverviewController.Caption := 'Контроллер: нет данных';
+    lblOverviewController.Caption := Localize('Контроллер: нет данных', 'Controller: no data');
+end;
+
+function TMainForm.HealthInfoTextForItem(Item: TListItem): string;
+var
+  Id, Idx: Integer;
+  Title, Help: string;
+begin
+  Result := '';
+  if (Item = nil) or (FSnapshot = nil) then
+    Exit;
+
+  if SameText(Item.Caption, 'NVMe') then
+  begin
+    if Item.SubItems.Count = 0 then
+      Exit;
+    Idx := Integer(NativeInt(Item.Data));
+    Title := Item.SubItems[0];
+    Help := NvmeHealthFieldHelp(Idx);
+    if Help <> '' then
+      Result := Title + sLineBreak + Help;
+    Exit;
+  end;
+
+  Id := Integer(NativeInt(Item.Data));
+  if (Id > 0) and (Item.SubItems.Count > 0) then
+  begin
+    Title := Item.SubItems[0];
+    Result := Format(Localize('%s (ID %d)', '%s (ID %d)'), [Title, Id]) +
+      sLineBreak + AtaAttrHelp(Id);
+  end;
+end;
+
+procedure TMainForm.ShowHealthInfoForItem(Item: TListItem);
+var
+  Txt: string;
+begin
+  Txt := HealthInfoTextForItem(Item);
+  if Txt = '' then
+    mmHealthInfo.Text := FHealthBaseText
+  else
+    mmHealthInfo.Text := FHealthBaseText + sLineBreak + sLineBreak + Txt;
+  mmHealthInfo.SelStart := 0;
+  mmHealthInfo.SelLength := 0;
+  mmHealthInfo.Perform(EM_SCROLLCARET, 0, 0);
+end;
+
+procedure TMainForm.lvHealthClick(Sender: TObject);
+var
+  P: TPoint;
+  Item: TListItem;
+begin
+  if lvHealth = nil then
+    Exit;
+  P := lvHealth.ScreenToClient(Mouse.CursorPos);
+  Item := lvHealth.GetItemAt(P.X, P.Y);
+  ShowHealthInfoForItem(Item);
 end;
 
 procedure TMainForm.UpdateHealth;
@@ -2337,6 +3180,7 @@ var
   Item: TListItem;
   L: string;
 begin
+  FHealthBaseText := '';
   lvHealth.Items.BeginUpdate;
   try
     lvHealth.Items.Clear;
@@ -2348,6 +3192,7 @@ begin
       for I := 0 to High(Kv) do
       begin
         Item := lvHealth.Items.Add;
+        Item.Data := Pointer(NativeInt(I));
         Item.Caption := 'NVMe';
         Item.SubItems.Add(Kv[I].Key);
         Item.SubItems.Add(Kv[I].Value);
@@ -2360,25 +3205,29 @@ begin
       for I := 0 to High(FSnapshot.Smart.Attributes) do
       begin
         Item := lvHealth.Items.Add;
+        Item.Data := Pointer(NativeInt(FSnapshot.Smart.Attributes[I].Id));
         Item.Caption := IntToStr(FSnapshot.Smart.Attributes[I].Id);
-        Item.SubItems.Add(FSnapshot.Smart.Attributes[I].Name);
+        Item.SubItems.Add(AtaAttrName(FSnapshot.Smart.Attributes[I].Id));
         Item.SubItems.Add(FSnapshot.Smart.Attributes[I].RawDisplay);
         Item.SubItems.Add(Format('%d / %d / %d', [FSnapshot.Smart.Attributes[I].Value,
           FSnapshot.Smart.Attributes[I].Worst, FSnapshot.Smart.Attributes[I].Threshold]));
-        Item.SubItems.Add(FSnapshot.Smart.Attributes[I].StatusText);
+        Item.SubItems.Add(SmartStatusText(FSnapshot.Smart.Attributes[I].Status,
+          FSnapshot.Smart.Attributes[I].StatusText));
       end;
     end
     else
     begin
       Item := lvHealth.Items.Add;
       Item.Caption := '—';
-      Item.SubItems.Add('SMART/Health недоступен');
+      Item.SubItems.Add(Localize('SMART/Health недоступен', 'SMART/Health unavailable'));
       if FSnapshot.Info.IsNvme and (FSnapshot.NvmeHealth.ErrorMessage <> '') then
         L := FSnapshot.NvmeHealth.ErrorMessage
       else if FSnapshot.Smart.ErrorMessage <> '' then
         L := FSnapshot.Smart.ErrorMessage
+      else if IsUserAnAdmin then
+        L := Localize('Контроллер не сообщает SMART/Health', 'The controller does not report SMART/Health')
       else
-        L := 'Запустите программу от имени администратора';
+        L := Localize('Запустите программу от имени администратора', 'Run the application as administrator');
       Item.SubItems.Add(L);
       Item.SubItems.Add('');
       Item.SubItems.Add('');
@@ -2396,6 +3245,7 @@ begin
       L := L + sLineBreak + FSnapshot.NvmeHealth.ErrorMessage;
     if (not FSnapshot.Smart.Available) and (FSnapshot.Smart.ErrorMessage <> '') then
       L := L + sLineBreak + FSnapshot.Smart.ErrorMessage;
+    FHealthBaseText := L;
     mmHealthInfo.Text := L;
   end;
 end;
@@ -2411,7 +3261,7 @@ begin
     lvBanks.Items.Clear;
     if FSnapshot = nil then
     begin
-      lblController.Caption := 'Контроллер: не определён';
+      lblController.Caption := Localize('Контроллер: не определён', 'Controller: not determined');
       lblController.Hint := lblController.Caption;
       mmFlash.Text := '';
       Exit;
@@ -2419,15 +3269,17 @@ begin
     F := FSnapshot.Flash;
     if not F.Attempted then
     begin
-      lblController.Caption := 'Контроллер: не определён';
+      lblController.Caption := Localize('Контроллер: не определён', 'Controller: not determined');
       lblController.Hint := lblController.Caption;
-      mmFlash.Text := 'Flash ID ещё не запрашивался. Нажмите «Читать Flash ID» или «Полная диагностика».';
+      mmFlash.Text := Localize(
+        'Flash ID ещё не запрашивался. Нажмите «Читать Flash ID» или «Полная диагностика».',
+        'Flash ID has not been requested yet. Click "Read Flash ID" or "Full diagnostics".');
       Exit;
     end;
     if F.ControllerName <> '' then
-      lblController.Caption := 'Контроллер: ' + F.ControllerName
+      lblController.Caption := Localize('Контроллер: ', 'Controller: ') + F.ControllerName
     else
-      lblController.Caption := 'Контроллер: не определён';
+      lblController.Caption := Localize('Контроллер: не определён', 'Controller: not determined');
     lblController.Hint := lblController.Caption;
 
     if F.Supported then
@@ -2440,16 +3292,19 @@ begin
         Item.SubItems.Add(F.Banks[I].Description);
       end;
       if Length(F.Banks) = 0 then
-        mmFlash.Text := IfThen(F.Message <> '', F.Message, 'Банки NAND не обнаружены.')
+        mmFlash.Text := IfThen(F.Message <> '', F.Message,
+          Localize('Банки NAND не обнаружены.', 'No NAND banks detected.'))
       else
         mmFlash.Text := IfThen(F.Message <> '', F.Message + sLineBreak, '') +
-          Format('Прочитано банков: %d', [Length(F.Banks)]);
+          Format(Localize('Прочитано банков: %d', 'Banks read: %d'), [Length(F.Banks)]);
     end
     else
     begin
       mmFlash.Text := F.Message;
       if (FSnapshot.Smart.Available) and (FSnapshot.Smart.ControllerHint <> '') then
-        mmFlash.Text := mmFlash.Text + sLineBreak + 'По данным SMART контроллер: ' + FSnapshot.Smart.ControllerHint;
+        mmFlash.Text := mmFlash.Text + sLineBreak +
+          Localize('По данным SMART контроллер: ', 'Controller according to SMART: ') +
+          FSnapshot.Smart.ControllerHint;
     end;
   finally
     lvBanks.Items.EndUpdate;
@@ -2462,8 +3317,8 @@ var
 begin
   if FSnapshot = nil then
   begin
-    lblTrimInfo.Text := 'Накопитель не выбран';
-    lblHmbInfo.Text := 'Накопитель не выбран';
+    lblTrimInfo.Text := Localize('Накопитель не выбран', 'No drive selected');
+    lblHmbInfo.Text := Localize('Накопитель не выбран', 'No drive selected');
     Exit;
   end;
 
@@ -2471,38 +3326,50 @@ begin
   if FSnapshot.Trim.Available then
   begin
     if FSnapshot.Trim.Supported and FSnapshot.Trim.TrimEnabled then
-      S := 'TRIM: поддерживается и включён'
+      S := Localize('TRIM: поддерживается и включён', 'TRIM: supported and enabled')
     else if FSnapshot.Trim.Supported then
-      S := 'TRIM: поддерживается, но выключен'
+      S := Localize('TRIM: поддерживается, но выключен', 'TRIM: supported but disabled')
     else
-      S := 'TRIM: не поддерживается';
+      S := Localize('TRIM: не поддерживается', 'TRIM: not supported');
     if FSnapshot.Trim.DeterministicTrim then
-      S := S + sLineBreak + 'Детерминированное чтение после TRIM: да';
+      S := S + sLineBreak + Localize('Детерминированное чтение после TRIM: да',
+        'Deterministic read after TRIM: yes');
     if FSnapshot.Trim.Note <> '' then
       S := S + sLineBreak + FSnapshot.Trim.Note;
   end
   else
-    S := 'TRIM: нет данных' + sLineBreak + FSnapshot.Trim.Note;
+    S := Localize('TRIM: нет данных', 'TRIM: no data') + sLineBreak + FSnapshot.Trim.Note;
   lblTrimInfo.Text := S;
 
   // HMB
   if FSnapshot.Hmb.Available then
   begin
-    S := 'Поддерживается: ' + IfThen(FSnapshot.Hmb.Supported, 'да', 'нет') + sLineBreak +
-      Format('Preferred: %d КБ · Minimum: %d КБ', [FSnapshot.Hmb.PreferredKB, FSnapshot.Hmb.MinimumKB]) +
-      sLineBreak + 'Включён: ' + IfThen(FSnapshot.Hmb.Enabled, 'да', 'нет / неизвестно');
+    S := Localize('Поддерживается: ', 'Supported: ') +
+      IfThen(FSnapshot.Hmb.Supported, Localize('да', 'yes'), Localize('нет', 'no')) + sLineBreak +
+      Format(Localize('Preferred: %d КБ · Minimum: %d КБ', 'Preferred: %d KB · Minimum: %d KB'),
+        [FSnapshot.Hmb.PreferredKB, FSnapshot.Hmb.MinimumKB]) +
+      sLineBreak + Localize('Включён: ', 'Enabled: ') +
+      IfThen(FSnapshot.Hmb.Enabled, Localize('да', 'yes'), Localize('нет / неизвестно', 'no / unknown'));
     if FSnapshot.Hmb.Note <> '' then
       S := S + sLineBreak + FSnapshot.Hmb.Note;
   end
   else
-    S := 'HMB: нет данных' + IfThen(FSnapshot.Hmb.Note <> '', ' — ' + FSnapshot.Hmb.Note, '');
+    S := Localize('HMB: нет данных', 'HMB: no data') +
+      IfThen(FSnapshot.Hmb.Note <> '', ' — ' + FSnapshot.Hmb.Note, '');
   lblHmbInfo.Text := S;
 
   // Secure erase availability hint
   if FSnapshot.Info.IsNvme then
-    lblEraseInfo.Caption := 'Только для NVMe. Требуются права администратора.'
+  begin
+    if IsUserAnAdmin then
+      lblEraseInfo.Caption := Localize('Только для NVMe.', 'NVMe only.')
+    else
+      lblEraseInfo.Caption := Localize('Только для NVMe. Требуются права администратора.',
+        'NVMe only. Administrator rights are required.');
+  end
   else
-    lblEraseInfo.Caption := 'Недоступно: накопитель не NVMe (' + FSnapshot.Info.BusName + ').';
+    lblEraseInfo.Caption := Localize('Недоступно: накопитель не NVMe (',
+      'Unavailable: the drive is not NVMe (') + FSnapshot.Info.BusName + ').';
 end;
 
 procedure TMainForm.UpdateReportPreview;
@@ -2568,7 +3435,8 @@ begin
     Exit;
   Info := FSnapshot.Info;
   SetBusy(True);
-  sbStatus.SimpleText := 'Полная диагностика: SMART, TRIM, HMB, Flash ID...';
+  sbStatus.SimpleText := Localize('Полная диагностика: SMART, TRIM, HMB, Flash ID...',
+    'Full diagnostics: SMART, TRIM, HMB, Flash ID...');
   Application.ProcessMessages;
   try
     try
@@ -2578,15 +3446,16 @@ begin
     except
       on E: Exception do
       begin
-        sbStatus.SimpleText := 'Ошибка диагностики: ' + E.Message;
-        MessageDlg('Ошибка диагностики: ' + E.Message, mtError, [mbOK], 0);
+        sbStatus.SimpleText := Localize('Ошибка диагностики: ', 'Diagnostics error: ') + E.Message;
+        MessageDlg(Localize('Ошибка диагностики: ', 'Diagnostics error: ') + E.Message, mtError, [mbOK], 0);
       end;
     end;
     if AUpdateUI then
     begin
       UpdateAll;
       if Result then
-        sbStatus.SimpleText := 'Полная диагностика завершена: ' + FSnapshot.Info.Model;
+        sbStatus.SimpleText := Localize('Полная диагностика завершена: ', 'Full diagnostics completed: ') +
+          FSnapshot.Info.Model;
     end;
   finally
     SetBusy(False);
@@ -2680,7 +3549,7 @@ begin
   if S <> '' then
   begin
     Clipboard.AsText := S;
-    sbStatus.SimpleText := 'Скопировано: ' + S;
+    sbStatus.SimpleText := Localize('Скопировано: ', 'Copied: ') + S;
   end;
 end;
 
@@ -2721,7 +3590,7 @@ begin
   if S <> '' then
   begin
     Clipboard.AsText := S;
-    sbStatus.SimpleText := 'Скопировано: ' + S;
+    sbStatus.SimpleText := Localize('Скопировано: ', 'Copied: ') + S;
   end;
 end;
 
@@ -2757,7 +3626,7 @@ begin
   if S <> '' then
   begin
     Clipboard.AsText := S;
-    sbStatus.SimpleText := Format('Скопировано строк: %d', [AList.Items.Count]);
+    sbStatus.SimpleText := Format(Localize('Скопировано строк: %d', 'Copied rows: %d'), [AList.Items.Count]);
   end;
 end;
 
@@ -2820,7 +3689,7 @@ begin
     if (M.SelLength = 0) and (M.Text <> '') then
     begin
       Clipboard.AsText := M.Text;
-      sbStatus.SimpleText := 'Скопирован весь текст';
+      sbStatus.SimpleText := Localize('Скопирован весь текст', 'Copied all text');
       Key := 0;
     end;
   end;
@@ -2833,12 +3702,12 @@ begin
   if FContextMemo.SelLength > 0 then
   begin
     Clipboard.AsText := FContextMemo.SelText;
-    sbStatus.SimpleText := 'Скопировано выделенное';
+    sbStatus.SimpleText := Localize('Скопировано выделенное', 'Copied selection');
   end
   else if FContextMemo.Text <> '' then
   begin
     Clipboard.AsText := FContextMemo.Text;
-    sbStatus.SimpleText := 'Скопирован весь текст';
+    sbStatus.SimpleText := Localize('Скопирован весь текст', 'Copied all text');
   end;
 end;
 
@@ -2847,7 +3716,7 @@ begin
   if (FContextMemo <> nil) and (FContextMemo.Text <> '') then
   begin
     Clipboard.AsText := FContextMemo.Text;
-    sbStatus.SimpleText := 'Скопирован весь текст';
+    sbStatus.SimpleText := Localize('Скопирован весь текст', 'Copied all text');
   end;
 end;
 
@@ -2877,11 +3746,11 @@ procedure TMainForm.InitCopyMenus;
 begin
   FTableMenu := TPopupMenu.Create(Self);
   miTableCopyRow := TMenuItem.Create(FTableMenu);
-  miTableCopyRow.Caption := 'Копировать строку';
+  miTableCopyRow.Caption := Localize('Копировать строку', 'Copy row');
   miTableCopyRow.OnClick := miTableCopyRowClick;
   FTableMenu.Items.Add(miTableCopyRow);
   miTableCopyAll := TMenuItem.Create(FTableMenu);
-  miTableCopyAll.Caption := 'Копировать всё';
+  miTableCopyAll.Caption := Localize('Копировать всё', 'Copy all');
   miTableCopyAll.OnClick := miTableCopyAllClick;
   FTableMenu.Items.Add(miTableCopyAll);
   FTableMenu.OnPopup := miTableMenuPopup;
@@ -2890,11 +3759,11 @@ begin
 
   FMemoMenu := TPopupMenu.Create(Self);
   miMemoCopy := TMenuItem.Create(FMemoMenu);
-  miMemoCopy.Caption := 'Копировать';
+  miMemoCopy.Caption := Localize('Копировать', 'Copy');
   miMemoCopy.OnClick := miMemoCopyClick;
   FMemoMenu.Items.Add(miMemoCopy);
   miMemoCopyAll := TMenuItem.Create(FMemoMenu);
-  miMemoCopyAll.Caption := 'Копировать всё';
+  miMemoCopyAll.Caption := Localize('Копировать всё', 'Copy all');
   miMemoCopyAll.OnClick := miMemoCopyAllClick;
   FMemoMenu.Items.Add(miMemoCopyAll);
   SetupMemo(mmSummary);
@@ -2932,18 +3801,20 @@ begin
       end;
       NewSnap.Trim := FSnapshot.Trim;
       NewSnap.Flash := FSnapshot.Flash;
+      NewSnap.UsbPassport := FSnapshot.UsbPassport;
       NewSnap.CollectedAt := FSnapshot.CollectedAt;
       SetSnapshot(NewSnap);
       UpdateHeader;
       UpdateHealth;
       UpdateOverview;
       UpdateReportPreview;
-      sbStatus.SimpleText := 'SMART обновлён';
+      sbStatus.SimpleText := Localize('SMART обновлён', 'SMART refreshed');
     except
       on E: Exception do
       begin
         NewSnap.Free;
-        MessageDlg('Ошибка обновления SMART: ' + E.Message, mtError, [mbOK], 0);
+        MessageDlg(Localize('Ошибка обновления SMART: ', 'SMART refresh error: ') + E.Message,
+          mtError, [mbOK], 0);
       end;
     end;
   finally
@@ -2984,7 +3855,7 @@ begin
   Dev := TStorageDevice.Create(D);
   try
     SetBusy(True);
-    sbStatus.SimpleText := 'Чтение Flash ID...';
+    sbStatus.SimpleText := Localize('Чтение Flash ID...', 'Reading Flash ID...');
     Application.ProcessMessages;
     try
       F := CurrentForceController;
@@ -2995,7 +3866,7 @@ begin
         Res := Reader.Read(Dev, F, False);
         if Res.NeedsUnlock then
         begin
-          if MessageBox(Handle,
+          if MessageBox(Handle, PChar(Localize(
             'Внимание! Обнаружен контроллер Phison PS3117 (S17) в заблокированном состоянии.' + sLineBreak + sLineBreak +
             'Для чтения Flash ID потребуется разблокировка: будут отправлены служебные команды ATA/VUC ' +
             '(engineering mode 0x92, C4/E0/C5/C6), изменяющие состояние контроллера.' + sLineBreak + sLineBreak +
@@ -3006,26 +3877,44 @@ begin
             '• возможны сбои или потеря данных, особенно на системном диске;' + sLineBreak +
             '• сервисные команды не документированы и не гарантируются производителем.' + sLineBreak + sLineBreak +
             'Продолжить подготовку к разблокировке?',
-            'Разблокировка Phison S17',
+            'Warning! Phison PS3117 (S17) controller detected in a locked state.' + sLineBreak + sLineBreak +
+            'Reading Flash ID requires unlocking: service ATA/VUC commands will be sent ' +
+            '(engineering mode 0x92, C4/E0/C5/C6) that change the controller state.' + sLineBreak + sLineBreak +
+            'Hazards in brief:' + sLineBreak +
+            '• the controller temporarily enters a service (unlocked) mode;' + sLineBreak +
+            '• a power/link loss or a handshake error may leave it' + sLineBreak +
+            '  in an intermediate state until reboot;' + sLineBreak +
+            '• failures or data loss are possible, especially on the system drive;' + sLineBreak +
+            '• service commands are undocumented and not guaranteed by the vendor.' + sLineBreak + sLineBreak +
+            'Continue preparing to unlock?')),
+            PChar(Localize('Разблокировка Phison S17', 'Phison S17 unlock')),
             MB_ICONWARNING or MB_YESNO or MB_DEFBUTTON2) <> IDYES then
           begin
             ApplyFlashResult;
-            sbStatus.SimpleText := 'Разблокировка S17 отменена пользователем';
+            sbStatus.SimpleText := Localize('Разблокировка S17 отменена пользователем',
+              'S17 unlock cancelled by user');
             Exit;
           end;
 
-          if MessageBox(Handle,
+          if MessageBox(Handle, PChar(Localize(
             'Подтвердите разблокировку Phison S17 ещё раз.' + sLineBreak + sLineBreak +
             'Во время разблокировки не отключайте питание и не запускайте операции с накопителем.' + sLineBreak +
             'Разблокировка меняет состояние контроллера; при сбое или ошибке handshake диск может' + sLineBreak +
             'потребовать перезагрузки/переподключения, а данные на диске могут пострадать.' + sLineBreak +
             'Убедитесь, что важные данные сохранены, и лучше используйте несистемный диск.' + sLineBreak + sLineBreak +
             'Выполнить разблокировку S17 и прочитать Flash ID?',
-            'Подтверждение разблокировки Phison S17',
+            'Confirm the Phison S17 unlock once more.' + sLineBreak + sLineBreak +
+            'Do not disconnect power or start operations on the drive during unlocking.' + sLineBreak +
+            'Unlocking changes the controller state; after a failure or handshake error the drive may' + sLineBreak +
+            'need a reboot/reconnect, and data on the drive may be damaged.' + sLineBreak +
+            'Make sure important data is backed up and preferably use a non-system drive.' + sLineBreak + sLineBreak +
+            'Unlock S17 and read Flash ID?')),
+            PChar(Localize('Подтверждение разблокировки Phison S17', 'Confirm Phison S17 unlock')),
             MB_ICONWARNING or MB_YESNO or MB_DEFBUTTON2) <> IDYES then
           begin
             ApplyFlashResult;
-            sbStatus.SimpleText := 'Разблокировка S17 отменена пользователем';
+            sbStatus.SimpleText := Localize('Разблокировка S17 отменена пользователем',
+              'S17 unlock cancelled by user');
             Exit;
           end;
 
@@ -3037,12 +3926,14 @@ begin
       end;
       ApplyFlashResult;
       if Res.Supported then
-        sbStatus.SimpleText := Format('Flash ID: контроллер %s, банков: %d', [Res.ControllerName, Length(Res.Banks)])
+        sbStatus.SimpleText := Format(Localize('Flash ID: контроллер %s, банков: %d',
+          'Flash ID: controller %s, banks: %d'), [Res.ControllerName, Length(Res.Banks)])
       else
-        sbStatus.SimpleText := 'Flash ID не прочитан: ' + Res.Message;
+        sbStatus.SimpleText := Localize('Flash ID не прочитан: ', 'Flash ID not read: ') + Res.Message;
     except
       on E: Exception do
-        MessageDlg('Ошибка чтения Flash ID: ' + E.Message, mtError, [mbOK], 0);
+        MessageDlg(Localize('Ошибка чтения Flash ID: ', 'Flash ID read error: ') + E.Message,
+          mtError, [mbOK], 0);
     end;
   finally
     SetBusy(False);
@@ -3064,7 +3955,7 @@ begin
     UpdateTools;
     UpdateOverview;
     UpdateReportPreview;
-    sbStatus.SimpleText := 'Информация о TRIM обновлена';
+    sbStatus.SimpleText := Localize('Информация о TRIM обновлена', 'TRIM information updated');
   finally
     Dev.Free;
   end;
@@ -3085,7 +3976,7 @@ begin
     UpdateTools;
     UpdateOverview;
     UpdateReportPreview;
-    sbStatus.SimpleText := 'Информация о HMB обновлена';
+    sbStatus.SimpleText := Localize('Информация о HMB обновлена', 'HMB information updated');
   finally
     Dev.Free;
   end;
@@ -3098,7 +3989,8 @@ begin
   Dlg := TFileOpenDialog.Create(Self);
   try
     Dlg.Options := [fdoPickFolders, fdoPathMustExist, fdoForceFileSystem];
-    Dlg.Title := 'Выберите папку для временного файла бенчмарка';
+    Dlg.Title := Localize('Выберите папку для временного файла бенчмарка',
+      'Select a folder for the benchmark temporary file');
     if Dlg.Execute then
       edtPath.Text := Dlg.FileName;
   finally
@@ -3118,22 +4010,26 @@ begin
     Exit;
   if not TryStrToInt(Trim(edtBlock.Text), BlockSize) then
   begin
-    MessageDlg('Некорректный размер блока.', mtWarning, [mbOK], 0);
+    MessageDlg(Localize('Некорректный размер блока.', 'Invalid block size.'),
+      mtWarning, [mbOK], 0);
     Exit;
   end;
   if not TryStrToInt(Trim(edtQueue.Text), Queue) then
   begin
-    MessageDlg('Некорректная глубина очереди.', mtWarning, [mbOK], 0);
+    MessageDlg(Localize('Некорректная глубина очереди.', 'Invalid queue depth.'),
+      mtWarning, [mbOK], 0);
     Exit;
   end;
   if not TryStrToInt(Trim(edtSeconds.Text), Secs) then
   begin
-    MessageDlg('Некорректная длительность теста.', mtWarning, [mbOK], 0);
+    MessageDlg(Localize('Некорректная длительность теста.', 'Invalid test duration.'),
+      mtWarning, [mbOK], 0);
     Exit;
   end;
   if not TryStrToInt(Trim(edtSize.Text), SizeMB) then
   begin
-    MessageDlg('Некорректный размер области теста.', mtWarning, [mbOK], 0);
+    MessageDlg(Localize('Некорректный размер области теста.', 'Invalid test area size.'),
+      mtWarning, [mbOK], 0);
     Exit;
   end;
   N := CurrentDriveIndex;
@@ -3152,7 +4048,12 @@ begin
   Cfg.FileSizeMB := SizeMB;
   BaseFolder := Trim(edtPath.Text);
   if BaseFolder = '' then
-    BaseFolder := GetEnvironmentVariable('TEMP');
+  begin
+    MessageDlg(Localize('Укажите папку для тестового файла на выбранном накопителе.',
+      'Specify a folder for the test file on the selected drive.'),
+      mtWarning, [mbOK], 0);
+    Exit;
+  end;
   BasePath := IncludeTrailingPathDelimiter(BaseFolder) + 'ssdchecker_bench.tmp';
   Cfg.FilePath := BasePath;
 
@@ -3164,8 +4065,8 @@ begin
   lbDrives.Enabled := False;
   pbBench.Position := 0;
   mmBenchRes.Text := '';
-  lblBenchStatus.Caption := 'Выполняется...';
-  sbStatus.SimpleText := 'Бенчмарк выполняется...';
+  lblBenchStatus.Caption := Localize('Выполняется...', 'Running...');
+  sbStatus.SimpleText := Localize('Бенчмарк выполняется...', 'Benchmark running...');
 
   try
     Res := RunBenchmark(Cfg,
@@ -3173,7 +4074,8 @@ begin
       begin
         if Cfg.Seconds > 0 then
           pbBench.Position := Min(100, Round(ElapsedSec / Cfg.Seconds * 100));
-        lblBenchStatus.Caption := Format('%.0f оп/с · %.1f с', [DoneOps / Max(ElapsedSec, 0.001), ElapsedSec]);
+        lblBenchStatus.Caption := Format(Localize('%.0f оп/с · %.1f с', '%.0f ops/s · %.1f s'),
+          [DoneOps / Max(ElapsedSec, 0.001), ElapsedSec]);
       end,
       function: Boolean
       begin
@@ -3193,25 +4095,1053 @@ begin
 
   if not Res.Ok then
   begin
-    lblBenchStatus.Caption := 'Ошибка';
-    mmBenchRes.Text := 'Ошибка: ' + Res.ErrorMessage;
-    sbStatus.SimpleText := 'Бенчмарк: ' + Res.ErrorMessage;
+    lblBenchStatus.Caption := Localize('Ошибка', 'Error');
+    mmBenchRes.Text := Localize('Ошибка: ', 'Error: ') + Res.ErrorMessage;
+    sbStatus.SimpleText := Localize('Бенчмарк: ', 'Benchmark: ') + Res.ErrorMessage;
     Exit;
   end;
   pbBench.Position := 100;
-  lblBenchStatus.Caption := Format('%.0f IOPS · %.1f МБ/с', [Res.Iops, Res.MBps]) +
-    IfThen(Res.Cancelled, ' (отменено)', '');
+  lblBenchStatus.Caption := Format('%.0f IOPS · %.1f ' +
+    Localize('МБ/с', 'MB/s'), [Res.Iops, Res.MBps]) +
+    IfThen(Res.Cancelled, Localize(' (отменено)', ' (cancelled)'), '');
   mmBenchRes.Text :=
-    Format('Операций: %d, передано: %s, время: %.2f с', [Res.Operations, FormatBytes(Res.BytesTransferred), Res.Seconds]) + sLineBreak +
-    Format('IOPS: %.0f, скорость: %.1f МБ/с', [Res.Iops, Res.MBps]) + sLineBreak +
-    Format('Задержка: avg %.3f мс, min %.3f мс, max %.3f мс', [Res.AvgLatencyMs, Res.MinLatencyMs, Res.MaxLatencyMs]);
+    Format(Localize('Операций: %d, передано: %s, время: %.2f с',
+      'Operations: %d, transferred: %s, time: %.2f s'),
+      [Res.Operations, FormatBytes(Res.BytesTransferred), Res.Seconds]) + sLineBreak +
+    Format(Localize('IOPS: %.0f, скорость: %.1f МБ/с', 'IOPS: %.0f, speed: %.1f MB/s'),
+      [Res.Iops, Res.MBps]) + sLineBreak +
+    Format(Localize('Задержка: avg %.3f мс, min %.3f мс, max %.3f мс',
+      'Latency: avg %.3f ms, min %.3f ms, max %.3f ms'),
+      [Res.AvgLatencyMs, Res.MinLatencyMs, Res.MaxLatencyMs]);
   mmBenchRes.Text := StringReplace(mmBenchRes.Text, sLineBreak, '   ', [rfReplaceAll]);
-  sbStatus.SimpleText := 'Бенчмарк завершён';
+  sbStatus.SimpleText := Localize('Бенчмарк завершён', 'Benchmark completed');
 end;
 
 procedure TMainForm.btnBenchCancelClick(Sender: TObject);
 begin
   FBenchCancel := True;
+end;
+
+procedure TMainForm.AddHtTrackedFile(const APath: string);
+var
+  I: Integer;
+begin
+  if APath = '' then
+    Exit;
+  for I := 0 to High(FHtTrackedFiles) do
+    if SameText(FHtTrackedFiles[I], APath) then
+      Exit;
+  SetLength(FHtTrackedFiles, Length(FHtTrackedFiles) + 1);
+  FHtTrackedFiles[High(FHtTrackedFiles)] := APath;
+end;
+
+procedure TMainForm.UpdateHtDeleteButton;
+begin
+  if btnHtDelete = nil then
+    Exit;
+  if FHtRunning then
+    btnHtDelete.Enabled := False
+  else
+    btnHtDelete.Enabled := (Length(FHtTrackedFiles) > 0) or
+      (Length(H2TestFindFiles(Trim(edtHtPath.Text))) > 0);
+end;
+
+procedure TMainForm.UpdateHtFreeSpace;
+var
+  FreeBytes: UInt64;
+  Err: string;
+begin
+  if (lblHtFree = nil) or (edtHtPath = nil) then
+    Exit;
+  if H2TestGetFreeBytes(Trim(edtHtPath.Text), FreeBytes, Err) then
+  begin
+    lblHtFree.Caption := Localize('Свободно: ', 'Free: ') + FormatBytes(Int64(FreeBytes));
+    lblHtFree.Hint := '';
+  end
+  else
+  begin
+    lblHtFree.Caption := Localize('Свободно: —', 'Free: —');
+    lblHtFree.Hint := Err;
+  end;
+end;
+
+procedure TMainForm.edtHtPathChange(Sender: TObject);
+begin
+  UpdateHtFreeSpace;
+  UpdateHtDeleteButton;
+end;
+
+procedure TMainForm.btnHtPathClick(Sender: TObject);
+var
+  Dlg: TFileOpenDialog;
+begin
+  Dlg := TFileOpenDialog.Create(Self);
+  try
+    Dlg.Options := [fdoPickFolders, fdoPathMustExist, fdoForceFileSystem];
+    Dlg.Title := Localize('Выберите папку для линейного теста записи (h2testw-режим)',
+      'Select a folder for the linear write test (h2testw-like mode)');
+    if Dlg.Execute then
+    begin
+      edtHtPath.Text := Dlg.FileName;
+      UpdateHtFreeSpace;
+      UpdateHtDeleteButton;
+    end;
+  finally
+    Dlg.Free;
+  end;
+end;
+
+procedure TMainForm.AddHtSample(const ASample: TH2TestSample);
+var
+  N: Integer;
+begin
+  N := Length(FHtSamples);
+  SetLength(FHtSamples, N + 1);
+  FHtSamples[N] := ASample;
+end;
+
+procedure TMainForm.UpdateHtFromWorker;
+var
+  Worker: TH2TestWorker;
+  Phase: TH2TestPhase;
+  DoneBytes, TotalBytes: UInt64;
+  ElapsedSec, SpeedMBps: Double;
+  Samples: TArray<TH2TestSample>;
+  I, Pct: Integer;
+  HasProgress: Boolean;
+begin
+  if (FHtWorker = nil) or not (FHtWorker is TH2TestWorker) then
+    Exit;
+  Worker := TH2TestWorker(FHtWorker);
+  HasProgress := Worker.TakeProgress(Phase, DoneBytes, TotalBytes, ElapsedSec,
+    SpeedMBps, Samples);
+  for I := 0 to High(Samples) do
+    AddHtSample(Samples[I]);
+  if HasProgress then
+  begin
+    if TotalBytes > 0 then
+      Pct := Min(100, Round(DoneBytes / TotalBytes * 100))
+    else
+      Pct := 0;
+    if Phase = htpWrite then
+    begin
+      pbHt.Position := Min(50, Pct div 2);
+      lblHtStatus.Caption := Format(Localize('Запись: %.1f МБ/с · %d%%', 'Write: %.1f MB/s · %d%%'),
+        [SpeedMBps, Pct]);
+    end
+    else
+    begin
+      pbHt.Position := 50 + Min(50, Pct div 2);
+      lblHtStatus.Caption := Format(Localize('Проверка: %.1f МБ/с · %d%%', 'Verify: %.1f MB/s · %d%%'),
+        [SpeedMBps, Pct]);
+    end;
+  end;
+  if Length(Samples) > 0 then
+    pbHtGraph.Invalidate;
+end;
+
+procedure TMainForm.HtTimerTick(Sender: TObject);
+begin
+  if FHtWorker = nil then
+  begin
+    FHtTimer.Enabled := False;
+    Exit;
+  end;
+  UpdateHtFromWorker;
+  if FHtWorker.Finished then
+    FinishHtTest;
+end;
+
+procedure TMainForm.FinishHtTest;
+var
+  Worker: TH2TestWorker;
+  Res: TH2TestResult;
+  I: Integer;
+begin
+  if FHtWorker = nil then
+    Exit;
+  FHtTimer.Enabled := False;
+  Worker := TH2TestWorker(FHtWorker);
+  UpdateHtFromWorker;
+  Worker.WaitFor;
+  Res := Worker.TestResult;
+  FHtWorker := nil;
+  Worker.Free;
+
+  FHtRunning := False;
+  btnHtStart.Enabled := True;
+  btnHtCancel.Enabled := False;
+  btnBenchStart.Enabled := True;
+  btnHtPath.Enabled := True;
+  edtHtPath.Enabled := True;
+  edtHtLimit.Enabled := True;
+  btnRefresh.Enabled := True;
+  btnFullScan.Enabled := True;
+  lbDrives.Enabled := True;
+
+  for I := 0 to High(Res.Files) do
+    AddHtTrackedFile(Res.Files[I]);
+  UpdateHtDeleteButton;
+  UpdateHtFreeSpace;
+  pbHtGraph.Invalidate;
+
+  if Res.Cancelled then
+  begin
+    lblHtStatus.Caption := Localize('Отменено', 'Cancelled');
+    mmHtRes.Text := Format(Localize(
+      'Тест отменён. Создано файлов: %d; они оставлены — удалить кнопкой «Удалить тестовые файлы».',
+      'Test cancelled. Files created: %d; they are kept — delete them with "Delete test files".'),
+      [Length(Res.Files)]);
+    sbStatus.SimpleText := Localize('Линейный тест отменён', 'Linear test cancelled');
+    Exit;
+  end;
+  if not Res.Ok then
+  begin
+    lblHtStatus.Caption := Localize('Ошибка', 'Error');
+    if Res.ErrorCount > 0 then
+      mmHtRes.Text := Format(Localize('Ошибок данных: %d. Первая: %s. Файлы оставлены.',
+        'Data errors: %d. First: %s. Files kept.'),
+        [Res.ErrorCount, Res.FirstError])
+    else
+      mmHtRes.Text := Localize('Ошибка: ', 'Error: ') + Res.ErrorMessage +
+        Localize('. Файлы оставлены.', '. Files kept.');
+    sbStatus.SimpleText := Localize('Линейный тест: ошибка', 'Linear test: error');
+    Exit;
+  end;
+
+  pbHt.Position := 100;
+  lblHtStatus.Caption := Format(Localize('Запись %.1f · Чтение %.1f МБ/с',
+    'Write %.1f · Read %.1f MB/s'),
+    [Res.WriteSpeedMBps, Res.ReadSpeedMBps]);
+  mmHtRes.Text := Format(Localize(
+    'OK: проверено %s; запись %.1f МБ/с, чтение %.1f МБ/с; файлов: %d. Файлы оставлены — удалить кнопкой.',
+    'OK: verified %s; write %.1f MB/s, read %.1f MB/s; files: %d. Files kept — delete with the button.'),
+    [FormatBytes(Int64(Res.VerifiedBytes)), Res.WriteSpeedMBps, Res.ReadSpeedMBps, Length(Res.Files)]);
+  sbStatus.SimpleText := Localize('Линейный тест завершён успешно', 'Linear test completed successfully');
+end;
+
+procedure TMainForm.DrawHtGraph(ACanvas: TCanvas; AWidth, AHeight: Integer;
+  AScale: Double; AViewL, AViewR: Double);
+var
+  C: TCanvas;
+  PlotL, PlotR, PlotT, PlotB, PlotW, PlotH: Integer;
+  I, X, Y: Integer;
+  BadgeX, BadgeY, BadgeW, BadgeH: Integer;
+  MaxSpeed, Val, ViewL, ViewR, ViewSpan, Frac: Double;
+  WriteColor, ReadColor, GridColor, AxisColor: TColor;
+  Txt: string;
+  R: TRect;
+  HasVisibleSample: Boolean;
+
+  function SpeedToY(ASpeed: Double): Integer;
+  begin
+    if MaxSpeed <= 0 then
+      MaxSpeed := 1;
+    if ASpeed < 0 then
+      ASpeed := 0;
+    if ASpeed > MaxSpeed then
+      ASpeed := MaxSpeed;
+    Result := PlotB - Round(ASpeed / MaxSpeed * PlotH);
+  end;
+
+  procedure DrawSeries(APhase: TH2TestPhase; AColor: TColor);
+  var
+    K, PX1, PY1, PX2, PY2: Integer;
+    HasPoint: Boolean;
+  begin
+    C.Pen.Color := AColor;
+    C.Pen.Width := Max(1, Round(1.5 * AScale));
+    C.Pen.Style := psSolid;
+    HasPoint := False;
+    for K := 0 to High(FHtSamples) do
+    begin
+      if FHtSamples[K].Phase <> APhase then
+        Continue;
+      if (FHtSamples[K].Fraction < ViewL) or (FHtSamples[K].Fraction > ViewR) then
+        Continue;
+      PX2 := PlotL + Round((Max(ViewL, Min(ViewR, FHtSamples[K].Fraction)) - ViewL) /
+        ViewSpan * PlotW);
+      PY2 := SpeedToY(FHtSamples[K].SpeedMBps);
+      if not HasPoint then
+      begin
+        PX1 := PX2;
+        PY1 := PY2;
+        HasPoint := True;
+      end
+      else
+      begin
+        C.MoveTo(PX1, PY1);
+        C.LineTo(PX2, PY2);
+        PX1 := PX2;
+        PY1 := PY2;
+      end;
+    end;
+    if HasPoint then
+    begin
+      // Небольшая точка в конце серии, чтобы одиночный замер был виден.
+      C.Brush.Color := AColor;
+      C.Brush.Style := bsSolid;
+      C.Ellipse(PX1 - Round(2 * AScale), PY1 - Round(2 * AScale),
+        PX1 + Round(2 * AScale), PY1 + Round(2 * AScale));
+      C.Brush.Style := bsClear;
+    end;
+  end;
+
+begin
+  ViewL := AViewL;
+  ViewR := AViewR;
+  if ViewR <= ViewL + 0.000001 then
+  begin
+    ViewL := 0;
+    ViewR := 1;
+  end;
+  if ViewL < 0 then
+    ViewL := 0;
+  if ViewR > 1 then
+    ViewR := 1;
+  if ViewR <= ViewL then
+  begin
+    ViewL := 0;
+    ViewR := 1;
+  end;
+  ViewSpan := ViewR - ViewL;
+
+  C := ACanvas;
+  R := Rect(0, 0, AWidth, AHeight);
+  C.Brush.Style := bsSolid;
+  C.Brush.Color := FPal.MainBg;
+  C.FillRect(R);
+  C.Pen.Style := psSolid;
+  C.Pen.Width := 1;
+  C.Pen.Color := FPal.SectionTitle;
+  C.Brush.Style := bsClear;
+  C.Rectangle(R);
+
+  PlotL := Round(56 * AScale);
+  PlotR := AWidth - Round(14 * AScale);
+  PlotT := Round(22 * AScale);
+  PlotB := AHeight - Round(22 * AScale);
+  PlotW := Max(1, PlotR - PlotL);
+  PlotH := Max(1, PlotB - PlotT);
+
+  WriteColor := FPal.Accent;
+  if FThemeLight then
+    ReadColor := RGB(0, 145, 100)
+  else
+    ReadColor := RGB(90, 220, 160);
+  GridColor := FPal.SegBg;
+  AxisColor := FPal.SectionTitle;
+
+  MaxSpeed := 0;
+  HasVisibleSample := False;
+  for I := 0 to High(FHtSamples) do
+    if (FHtSamples[I].Fraction >= ViewL) and (FHtSamples[I].Fraction <= ViewR) then
+    begin
+      HasVisibleSample := True;
+      if FHtSamples[I].SpeedMBps > MaxSpeed then
+        MaxSpeed := FHtSamples[I].SpeedMBps;
+    end;
+  if MaxSpeed < 1 then
+    MaxSpeed := 1;
+  MaxSpeed := MaxSpeed * 1.15;
+
+  C.Font.Name := 'Segoe UI';
+  C.Font.Style := [];
+  C.Font.Size := Max(1, Round(8 * AScale));
+  C.Font.Color := FPal.Hint;
+
+  // Горизонтальная сетка и подписи скорости.
+  for I := 0 to 4 do
+  begin
+    Val := MaxSpeed * (4 - I) / 4;
+    Y := PlotT + Round(PlotH * I / 4);
+    C.Pen.Color := GridColor;
+    C.Pen.Width := 1;
+    C.MoveTo(PlotL, Y);
+    C.LineTo(PlotR, Y);
+    if Val >= 10 then
+      Txt := Format('%.0f', [Val])
+    else
+      Txt := Format('%.1f', [Val]);
+    C.Font.Color := FPal.Hint;
+    C.TextOut(PlotL - Round(8 * AScale) - C.TextWidth(Txt),
+      Y - C.TextHeight(Txt) div 2, Txt);
+  end;
+
+  // Вертикальная сетка и подписи процента пройденной области.
+  for I := 0 to 4 do
+  begin
+    X := PlotL + Round(PlotW * I / 4);
+    C.Pen.Color := GridColor;
+    C.Pen.Width := 1;
+    C.MoveTo(X, PlotT);
+    C.LineTo(X, PlotB);
+    Frac := ViewL + ViewSpan * I / 4;
+    if ViewSpan >= 0.999 then
+    begin
+      if I = 0 then
+        Txt := '0%'
+      else if I = 4 then
+        Txt := '100%'
+      else
+        Txt := IntToStr(I * 25) + '%';
+    end
+    else if ViewSpan * 100 < 20 then
+      Txt := Format('%.1f%%', [Frac * 100])
+    else
+      Txt := Format('%.0f%%', [Frac * 100]);
+    C.Font.Color := FPal.Hint;
+    C.TextOut(X - C.TextWidth(Txt) div 2, PlotB + Round(4 * AScale), Txt);
+  end;
+
+  // Оси.
+  C.Pen.Color := AxisColor;
+  C.Pen.Width := 1;
+  C.MoveTo(PlotL, PlotT);
+  C.LineTo(PlotL, PlotB);
+  C.LineTo(PlotR, PlotB);
+
+  if Length(FHtSamples) = 0 then
+  begin
+    Txt := Localize('График скорости появится после запуска теста',
+      'The speed chart will appear after the test starts');
+    C.Font.Color := FPal.Hint;
+    C.TextOut(PlotL + (PlotW - C.TextWidth(Txt)) div 2,
+      PlotT + (PlotH - C.TextHeight(Txt)) div 2, Txt);
+  end
+  else if not HasVisibleSample then
+  begin
+    Txt := Localize('Нет данных в выбранном диапазоне', 'No data in the selected range');
+    C.Font.Color := FPal.Hint;
+    C.TextOut(PlotL + (PlotW - C.TextWidth(Txt)) div 2,
+      PlotT + (PlotH - C.TextHeight(Txt)) div 2, Txt);
+  end
+  else
+  begin
+    DrawSeries(htpWrite, WriteColor);
+    DrawSeries(htpVerify, ReadColor);
+  end;
+
+  // Легенда.
+  R := Rect(PlotR - Round(210 * AScale), Round(4 * AScale), PlotR,
+    Round(18 * AScale));
+  C.Font.Color := WriteColor;
+  C.TextOut(R.Left, R.Top, Localize('— Запись', '— Write'));
+  C.Font.Color := ReadColor;
+  C.TextOut(R.Left + Round(85 * AScale), R.Top, Localize('— Чтение', '— Read'));
+  C.Font.Color := FPal.Hint;
+  if ViewSpan < 0.999 then
+    Txt := Format(Localize('МБ/с · %.1f–%.1f%%', 'MB/s · %.1f–%.1f%%'), [ViewL * 100, ViewR * 100])
+  else
+    Txt := Localize('МБ/с', 'MB/s');
+  C.TextOut(Round(8 * AScale), Round(6 * AScale), Txt);
+
+  // Плашка во время перетаскивания: сразу видно, что график сдвигается.
+  if FHtPanning then
+  begin
+    Txt := Format(Localize('Перетаскивание: %.1f–%.1f%%', 'Dragging: %.1f–%.1f%%'),
+      [ViewL * 100, ViewR * 100]);
+    C.Font.Name := 'Segoe UI';
+    C.Font.Style := [fsBold];
+    C.Font.Size := Max(1, Round(9 * AScale));
+    BadgeW := C.TextWidth(Txt) + Round(24 * AScale);
+    BadgeH := C.TextHeight(Txt) + Round(12 * AScale);
+    BadgeX := PlotL + (PlotW - BadgeW) div 2;
+    BadgeY := PlotT + Round(8 * AScale);
+    C.Brush.Style := bsSolid;
+    C.Brush.Color := FPal.TopBg;
+    C.Pen.Color := FPal.Accent;
+    C.Pen.Width := Max(1, Round(1.5 * AScale));
+    C.RoundRect(BadgeX, BadgeY, BadgeX + BadgeW, BadgeY + BadgeH,
+      Round(6 * AScale), Round(6 * AScale));
+    C.Brush.Style := bsClear;
+    C.Font.Color := FPal.Text;
+    C.TextOut(BadgeX + Round(12 * AScale),
+      BadgeY + (BadgeH - C.TextHeight(Txt)) div 2, Txt);
+    C.Font.Style := [];
+    C.Pen.Width := 1;
+  end;
+end;
+
+procedure TMainForm.HtGraphPaint(Sender: TObject);
+var
+  PB: TPaintBox;
+begin
+  PB := Sender as TPaintBox;
+  DrawHtGraph(PB.Canvas, PB.ClientWidth, PB.ClientHeight, FScale, 0, 1);
+end;
+
+procedure TMainForm.HtGraphClick(Sender: TObject);
+begin
+  if not FHtRunning then
+    ShowHtFullGraph;
+end;
+
+procedure TMainForm.HtGraphMenuOpenClick(Sender: TObject);
+begin
+  if not FHtRunning then
+    ShowHtFullGraph;
+end;
+
+procedure TMainForm.HtGraphMenuSaveClick(Sender: TObject);
+begin
+  if not FHtRunning then
+    SaveHtGraphInteractive;
+end;
+
+procedure TMainForm.HtFullGraphPaint(Sender: TObject);
+var
+  PB: THtGraphView;
+  Scale: Double;
+begin
+  PB := Sender as THtGraphView;
+  Scale := Min(PB.ClientWidth / 960.0, PB.ClientHeight / 540.0);
+  if Scale < FScale then
+    Scale := FScale;
+  if Scale < 1 then
+    Scale := 1;
+  DrawHtGraph(PB.Canvas, PB.ClientWidth, PB.ClientHeight, Scale,
+    FHtZoomL, FHtZoomR);
+end;
+
+procedure TMainForm.HtFullFormKeyDown(Sender: TObject; var Key: Word;
+  Shift: TShiftState);
+begin
+  if Key = VK_ESCAPE then
+  begin
+    Key := 0;
+    if FHtFullForm <> nil then
+      FHtFullForm.Close;
+  end
+  else if (Key = VK_ADD) or ((Key = $BB) and (ssShift in Shift)) then
+  begin
+    // Клавиша «+» — приблизить по центру текущего диапазона.
+    HtFullGraphZoom(0.5, 0.8);
+    Key := 0;
+  end
+  else if (Key = VK_SUBTRACT) or (Key = $BD) or (Key = $6D) then
+  begin
+    HtFullGraphZoom(0.5, 1.25);
+    Key := 0;
+  end
+  else if (Key = Ord('0')) or (Key = VK_NUMPAD0) then
+  begin
+    FHtZoomL := 0;
+    FHtZoomR := 1;
+    FHtPanning := False;
+    UpdateHtGraphCursor;
+    if FHtFullGraph <> nil then
+      FHtFullGraph.Invalidate;
+    Key := 0;
+  end;
+end;
+
+procedure TMainForm.HtFullGraphZoom(AAnchorFrac, AFactor: Double);
+var
+  Span, NewSpan, NewL, AnchorFrac: Double;
+begin
+  Span := FHtZoomR - FHtZoomL;
+  if Span <= 0.000001 then
+  begin
+    FHtZoomL := 0;
+    FHtZoomR := 1;
+    Span := 1;
+  end;
+  AnchorFrac := FHtZoomL + Max(0.0, Min(1.0, AAnchorFrac)) * Span;
+  NewSpan := Span * AFactor;
+  if NewSpan < 0.0005 then
+    NewSpan := 0.0005;
+  if NewSpan > 1 then
+    NewSpan := 1;
+  NewL := AnchorFrac - (AnchorFrac - FHtZoomL) * (NewSpan / Span);
+  if NewL < 0 then
+    NewL := 0;
+  if NewL > 1 - NewSpan then
+    NewL := 1 - NewSpan;
+  FHtZoomL := NewL;
+  FHtZoomR := NewL + NewSpan;
+  UpdateHtGraphCursor;
+  if FHtFullGraph <> nil then
+    FHtFullGraph.Invalidate;
+end;
+
+procedure TMainForm.UpdateHtGraphCursor;
+begin
+  if FHtFullGraph = nil then
+    Exit;
+  if FHtPanning or ((FHtZoomR - FHtZoomL) < 0.999) then
+    FHtFullGraph.Cursor := crSizeWE
+  else
+    FHtFullGraph.Cursor := crDefault;
+end;
+
+procedure TMainForm.HtFullGraphMouseWheel(Sender: TObject; Shift: TShiftState;
+  WheelDelta: Integer; MousePos: TPoint; var Handled: Boolean);
+var
+  PB: THtGraphView;
+  Scale, Span, CursorFrac: Double;
+  PlotL, PlotR, X: Integer;
+begin
+  if WheelDelta = 0 then
+    Exit;
+  PB := Sender as THtGraphView;
+  Scale := Min(PB.ClientWidth / 960.0, PB.ClientHeight / 540.0);
+  if Scale < FScale then
+    Scale := FScale;
+  if Scale < 1 then
+    Scale := 1;
+  PlotL := Round(56 * Scale);
+  PlotR := PB.ClientWidth - Round(14 * Scale);
+  X := MousePos.X;
+  if X < PlotL then
+    X := PlotL;
+  if X > PlotR then
+    X := PlotR;
+  Span := FHtZoomR - FHtZoomL;
+  if Span <= 0.000001 then
+  begin
+    FHtZoomL := 0;
+    FHtZoomR := 1;
+    Span := 1;
+  end;
+  CursorFrac := FHtZoomL + Max(0.0, Min(1.0, (X - PlotL) / Max(1, PlotR - PlotL))) * Span;
+  HtFullGraphZoom((CursorFrac - FHtZoomL) / Span,
+    IfThen(WheelDelta > 0, 0.8, 1.25));
+  Handled := True;
+end;
+
+procedure TMainForm.HtFullGraphMouseDown(Sender: TObject; Button: TMouseButton;
+  Shift: TShiftState; X, Y: Integer);
+var
+  Span: Double;
+begin
+  if Button <> mbLeft then
+    Exit;
+  Span := FHtZoomR - FHtZoomL;
+  if Span >= 0.999 then
+    Exit; // сдвигать имеет смысл только увеличенный график
+  FHtPanning := True;
+  FHtPanStartX := X;
+  FHtPanStartL := FHtZoomL;
+  FHtPanStartR := FHtZoomR;
+  FHtPanNextPaint := 0;
+  TControlAccess(Sender as TControl).MouseCapture := True;
+  UpdateHtGraphCursor;
+  if FHtFullGraph <> nil then
+    FHtFullGraph.Invalidate; // сразу показать плашку перетаскивания
+end;
+
+procedure TMainForm.HtFullGraphMouseMove(Sender: TObject; Shift: TShiftState;
+  X, Y: Integer);
+var
+  PB: THtGraphView;
+  Scale, Span, ShiftFrac, NewL: Double;
+  PlotW: Integer;
+  NowTick: UInt64;
+begin
+  if not FHtPanning then
+    Exit;
+  PB := Sender as THtGraphView;
+  if not (ssLeft in Shift) then
+  begin
+    FHtPanning := False;
+    TControlAccess(PB).MouseCapture := False;
+    UpdateHtGraphCursor;
+    PB.Invalidate;
+    Exit;
+  end;
+  Scale := Min(PB.ClientWidth / 960.0, PB.ClientHeight / 540.0);
+  if Scale < FScale then
+    Scale := FScale;
+  if Scale < 1 then
+    Scale := 1;
+  PlotW := Max(1, PB.ClientWidth - Round(56 * Scale) - Round(14 * Scale));
+  Span := FHtPanStartR - FHtPanStartL;
+  if Span <= 0 then
+    Exit;
+  ShiftFrac := -(X - FHtPanStartX) / PlotW * Span;
+  NewL := FHtPanStartL + ShiftFrac;
+  if NewL < 0 then
+    NewL := 0;
+  if NewL > 1 - Span then
+    NewL := 1 - Span;
+  if NewL <> FHtZoomL then
+  begin
+    FHtZoomL := NewL;
+    FHtZoomR := NewL + Span;
+    // Перерисовываем не чаще ~60 раз в секунду, чтобы движение было плавным.
+    NowTick := GetTickCount64;
+    if NowTick >= FHtPanNextPaint then
+    begin
+      FHtPanNextPaint := NowTick + 16;
+      PB.Invalidate;
+    end;
+  end;
+end;
+
+procedure TMainForm.HtFullGraphMouseUp(Sender: TObject; Button: TMouseButton;
+  Shift: TShiftState; X, Y: Integer);
+begin
+  if not FHtPanning then
+    Exit;
+  FHtPanning := False;
+  TControlAccess(Sender as TControl).MouseCapture := False;
+  UpdateHtGraphCursor;
+  if Sender is THtGraphView then
+    THtGraphView(Sender).Invalidate;
+end;
+
+procedure TMainForm.HtFullGraphDblClick(Sender: TObject);
+begin
+  FHtZoomL := 0;
+  FHtZoomR := 1;
+  FHtPanning := False;
+  if FHtFullGraph <> nil then
+  begin
+    TControlAccess(FHtFullGraph).MouseCapture := False;
+    UpdateHtGraphCursor;
+    FHtFullGraph.Invalidate;
+  end;
+end;
+
+procedure TMainForm.btnHtFullSaveClick(Sender: TObject);
+begin
+  SaveHtGraphInteractive;
+end;
+
+procedure TMainForm.btnHtFullCloseClick(Sender: TObject);
+begin
+  if FHtFullForm <> nil then
+    FHtFullForm.Close;
+end;
+
+procedure TMainForm.ShowHtFullGraph;
+var
+  F: TForm;
+  TopPnl: TPanel;
+  Title, HintLbl: TLabel;
+  BtnSave, BtnClose: TButton;
+  PB: THtGraphView;
+begin
+  if FHtRunning then
+    Exit;
+  F := TForm.Create(Self);
+  FHtFullForm := F;
+  try
+    // Обычное изменяемое окно: открывается развёрнутым, но его можно
+    // восстановить, уменьшить или растянуть за границы окна.
+    F.BorderStyle := bsSizeable;
+    F.Color := FPal.MainBg;
+    F.Font.Name := 'Segoe UI';
+    F.Font.Size := Max(10, Round(10 * FScale));
+    F.KeyPreview := True;
+    F.Caption := Localize(
+      'График проверки объёма — колесо: масштаб, перетаскивание: сдвиг, 2× клик: сброс',
+      'Volume check chart — wheel: zoom, drag: pan, double-click: reset');
+    F.OnKeyDown := HtFullFormKeyDown;
+    F.Constraints.MinWidth := PX(640);
+    F.Constraints.MinHeight := PX(420);
+    F.Width := PX(1200);
+    F.Height := PX(800);
+    F.Position := poScreenCenter;
+    F.WindowState := wsMaximized;
+    FHtZoomL := 0;
+    FHtZoomR := 1;
+    FHtPanning := False;
+
+    TopPnl := TPanel.Create(F);
+    TopPnl.Parent := F;
+    TopPnl.Align := alTop;
+    TopPnl.Height := PX(72);
+    TopPnl.BevelOuter := bvNone;
+    TopPnl.StyleElements := [];
+    TopPnl.Color := FPal.TopBg;
+
+    Title := TLabel.Create(F);
+    Title.Parent := TopPnl;
+    Title.Transparent := True;
+    Title.StyleElements := [];
+    Title.Font.Name := 'Segoe UI';
+    Title.Font.Size := Max(11, Round(12 * FScale));
+    Title.Font.Style := [fsBold];
+    Title.Font.Color := FPal.Text;
+    Title.Caption := Localize('График скорости: линейная запись и проверка объёма',
+      'Speed chart: sequential write and volume verification');
+    Title.Left := PX(20);
+    Title.Top := PX(12);
+
+    HintLbl := TLabel.Create(F);
+    HintLbl.Parent := TopPnl;
+    HintLbl.Transparent := True;
+    HintLbl.StyleElements := [];
+    HintLbl.Font.Name := 'Segoe UI';
+    HintLbl.Font.Size := Max(9, Round(9 * FScale));
+    HintLbl.Font.Color := FPal.Hint;
+    HintLbl.Caption := Localize(
+      'Колесо мыши — масштаб · зажмите левую кнопку и тяните — сдвиг · 2× клик — сброс',
+      'Mouse wheel — zoom · hold left button and drag — pan · double-click — reset');
+    HintLbl.Left := PX(20);
+    HintLbl.Top := PX(42);
+
+    BtnClose := NewButton(TopPnl, Localize('Закрыть (Esc)', 'Close (Esc)'), 0, PX(18), PX(160), PX(34),
+      btnHtFullCloseClick);
+    BtnClose.Font.Name := 'Segoe UI';
+    BtnClose.Font.Size := Max(10, Round(10 * FScale));
+    BtnClose.Anchors := [akTop, akRight];
+    BtnClose.Left := F.ClientWidth - BtnClose.Width - PX(20);
+
+    BtnSave := NewButton(TopPnl, Localize('Сохранить PNG…', 'Save PNG…'), 0, PX(18), PX(190), PX(34),
+      btnHtFullSaveClick);
+    BtnSave.Font.Name := 'Segoe UI';
+    BtnSave.Font.Size := Max(10, Round(10 * FScale));
+    BtnSave.Anchors := [akTop, akRight];
+    BtnSave.Left := BtnClose.Left - BtnSave.Width - PX(10);
+
+    PB := THtGraphView.Create(F);
+    PB.Parent := F;
+    PB.Align := alClient;
+    PB.AlignWithMargins := True;
+    PB.Margins.SetBounds(PX(16), PX(8), PX(16), PX(16));
+    PB.Color := FPal.MainBg;
+    PB.OnGraphPaint := HtFullGraphPaint;
+    PB.OnMouseDown := HtFullGraphMouseDown;
+    PB.OnMouseMove := HtFullGraphMouseMove;
+    PB.OnMouseUp := HtFullGraphMouseUp;
+    PB.OnDblClick := HtFullGraphDblClick;
+    TControlAccess(PB).OnMouseWheel := HtFullGraphMouseWheel;
+    FHtFullGraph := PB;
+    UpdateHtGraphCursor;
+
+    F.ShowModal;
+  finally
+    FHtPanning := False;
+    Screen.Cursor := crDefault;
+    FHtFullGraph := nil;
+    FHtFullForm := nil;
+    F.Free;
+  end;
+end;
+
+procedure TMainForm.SaveHtGraphInteractive;
+var
+  Dlg: TSaveDialog;
+  FileName: string;
+  Bmp: TBitmap;
+  Png: TPngImage;
+  W, H: Integer;
+  Scale: Double;
+begin
+  if Length(FHtSamples) = 0 then
+  begin
+    MessageDlg(Localize('График пуст: сначала выполните тест.', 'The chart is empty: run the test first.'),
+      mtInformation, [mbOK], 0);
+    Exit;
+  end;
+  Dlg := TSaveDialog.Create(Self);
+  try
+    Dlg.Title := Localize('Сохранить график', 'Save chart');
+    Dlg.Filter := Localize('PNG изображение (*.png)|*.png', 'PNG image (*.png)|*.png');
+    Dlg.DefaultExt := 'png';
+    Dlg.Options := [ofOverwritePrompt, ofPathMustExist];
+    Dlg.FileName := 'ssdchecker_volume_graph_' + FormatDateTime('yyyymmdd_hhnnss', Now) + '.png';
+    if not Dlg.Execute then
+      Exit;
+    FileName := Dlg.FileName;
+    if ExtractFileExt(FileName) = '' then
+      FileName := FileName + '.png';
+  finally
+    Dlg.Free;
+  end;
+  W := 1920;
+  H := 1080;
+  Scale := Min(W / 960.0, H / 540.0);
+  Bmp := TBitmap.Create;
+  try
+    Bmp.PixelFormat := pf24bit;
+    Bmp.SetSize(W, H);
+    if FHtFullForm <> nil then
+      DrawHtGraph(Bmp.Canvas, W, H, Scale, FHtZoomL, FHtZoomR)
+    else
+      DrawHtGraph(Bmp.Canvas, W, H, Scale, 0, 1);
+    Png := TPngImage.Create;
+    try
+      Png.Assign(Bmp);
+      Png.SaveToFile(FileName);
+    finally
+      Png.Free;
+    end;
+    MessageDlg(Localize('График сохранён:', 'Chart saved:') + sLineBreak + FileName,
+      mtInformation, [mbOK], 0);
+  except
+    on E: Exception do
+      MessageDlg(Localize('Не удалось сохранить график: ', 'Failed to save the chart: ') + E.Message,
+        mtError, [mbOK], 0);
+  end;
+  Bmp.Free;
+end;
+
+procedure TMainForm.btnHtCancelClick(Sender: TObject);
+begin
+  FHtCancel := True;
+  if (FHtWorker <> nil) and (FHtWorker is TH2TestWorker) then
+    TH2TestWorker(FHtWorker).RequestCancel;
+  lblHtStatus.Caption := Localize('Отмена...', 'Cancelling...');
+end;
+
+procedure TMainForm.btnHtStartClick(Sender: TObject);
+var
+  Folder, Err, Msg: string;
+  FreeBytes, PlanBytes: UInt64;
+  LimitInt: Integer;
+  Cfg: TH2TestConfig;
+begin
+  if FHtRunning then
+    Exit;
+  Folder := Trim(edtHtPath.Text);
+  if Folder = '' then
+  begin
+    MessageDlg(Localize('Укажите папку для теста на выбранном накопителе.',
+      'Specify a folder for the test on the selected drive.'),
+      mtWarning, [mbOK], 0);
+    Exit;
+  end;
+  if not H2TestGetFreeBytes(Folder, FreeBytes, Err) then
+  begin
+    MessageDlg(Localize('Линейный тест: ', 'Linear test: ') + Err, mtWarning, [mbOK], 0);
+    Exit;
+  end;
+  if not TryStrToInt(Trim(edtHtLimit.Text), LimitInt) or (LimitInt < 0) then
+  begin
+    MessageDlg(Localize('Некорректный лимит размера теста.', 'Invalid test size limit.'),
+      mtWarning, [mbOK], 0);
+    Exit;
+  end;
+  PlanBytes := H2TestPlanBytes(FreeBytes, Cardinal(LimitInt), H2TEST_DEFAULT_BLOCK);
+  if PlanBytes < H2TEST_DEFAULT_BLOCK then
+  begin
+    MessageDlg(Localize('Недостаточно свободного места для линейного теста.',
+      'Not enough free space for the linear test.'), mtWarning, [mbOK], 0);
+    Exit;
+  end;
+
+  Msg := Localize('Будет последовательно записано и проверено ',
+    'The following will be sequentially written and verified: ') +
+    FormatBytes(Int64(PlanBytes)) + Localize(' в папке:', ' in folder:') + sLineBreak +
+    Folder + sLineBreak + sLineBreak +
+    Localize('Свободно: ', 'Free: ') + FormatBytes(Int64(FreeBytes)) + sLineBreak +
+    Localize('Тест создаёт файлы ', 'The test creates files ') + H2TEST_PREFIX + '*.bin' +
+    Localize(' и заполняет свободное место.', ' and fills the free space.') + sLineBreak +
+    Localize('Таблица разделов и отступ перед разделом не затрагиваются.',
+      'The partition table and space before the partition are not touched.') + sLineBreak +
+    Localize('После проверки файлы останутся; удалить их можно кнопкой «Удалить тестовые файлы».',
+      'The files remain after verification; delete them with "Delete test files".') +
+    sLineBreak + sLineBreak + Localize('Продолжить?', 'Continue?');
+  if MessageBox(Handle, PChar(Msg),
+    PChar(Localize('Линейная запись и проверка', 'Sequential write and verification')),
+    MB_YESNO or MB_ICONWARNING or MB_DEFBUTTON2) <> IDYES then
+    Exit;
+
+  Cfg := Default(TH2TestConfig);
+  Cfg.Folder := Folder;
+  Cfg.LimitMB := Cardinal(LimitInt);
+  Cfg.BlockSize := H2TEST_DEFAULT_BLOCK;
+
+  FHtCancel := False;
+  FHtRunning := True;
+  SetLength(FHtSamples, 0);
+  FHtZoomL := 0;
+  FHtZoomR := 1;
+  pbHt.Position := 0;
+  mmHtRes.Text := '';
+  lblHtStatus.Caption := Localize('Подготовка...', 'Preparing...');
+  btnHtStart.Enabled := False;
+  btnHtCancel.Enabled := True;
+  btnHtDelete.Enabled := False;
+  btnBenchStart.Enabled := False;
+  btnHtPath.Enabled := False;
+  edtHtPath.Enabled := False;
+  edtHtLimit.Enabled := False;
+  btnRefresh.Enabled := False;
+  btnFullScan.Enabled := False;
+  lbDrives.Enabled := False;
+  pbHtGraph.Invalidate;
+
+  FHtWorker := TH2TestWorker.Create(Cfg);
+  TH2TestWorker(FHtWorker).Start;
+  FHtTimer.Enabled := True;
+end;
+
+procedure TMainForm.btnHtDeleteClick(Sender: TObject);
+var
+  All: TArray<string>;
+  Scanned: TArray<string>;
+  Remaining: TArray<string>;
+  I, Deleted: Integer;
+  Err, Msg: string;
+
+  procedure AddPath(const APath: string);
+  var
+    J: Integer;
+  begin
+    for J := 0 to High(All) do
+      if SameText(All[J], APath) then
+        Exit;
+    SetLength(All, Length(All) + 1);
+    All[High(All)] := APath;
+  end;
+
+begin
+  if FHtRunning then
+    Exit;
+  SetLength(All, 0);
+  Scanned := H2TestFindFiles(Trim(edtHtPath.Text));
+  for I := 0 to High(Scanned) do
+    AddPath(Scanned[I]);
+  for I := 0 to High(FHtTrackedFiles) do
+    AddPath(FHtTrackedFiles[I]);
+
+  if Length(All) = 0 then
+  begin
+    MessageDlg(Localize('Тестовые файлы ' + H2TEST_PREFIX + '*.bin не найдены.',
+      'No test files ' + H2TEST_PREFIX + '*.bin found.'),
+      mtInformation, [mbOK], 0);
+    UpdateHtDeleteButton;
+    Exit;
+  end;
+
+  Msg := Format(Localize('Удалить тестовые файлы (%d шт.)?', 'Delete test files (%d)?'),
+    [Length(All)]) + sLineBreak +
+    Localize('Удаляются только файлы ' + H2TEST_PREFIX + '*.bin, созданные тестом.',
+      'Only files ' + H2TEST_PREFIX + '*.bin created by the test are deleted.');
+  if MessageBox(Handle, PChar(Msg),
+    PChar(Localize('Удаление тестовых файлов', 'Delete test files')),
+    MB_YESNO or MB_ICONQUESTION or MB_DEFBUTTON2) <> IDYES then
+    Exit;
+
+  if not H2TestDeleteFiles(All, Deleted, Err) then
+  begin
+    lblHtStatus.Caption := Localize('Ошибка удаления', 'Delete error');
+    mmHtRes.Text := Format(Localize('Удалено файлов: %d. Ошибка: %s', 'Files deleted: %d. Error: %s'),
+      [Deleted, Err]);
+  end
+  else
+  begin
+    lblHtStatus.Caption := Localize('Файлы удалены', 'Files deleted');
+    mmHtRes.Text := Format(Localize('Удалено тестовых файлов: %d.', 'Test files deleted: %d.'),
+      [Deleted]);
+  end;
+
+  SetLength(Remaining, 0);
+  for I := 0 to High(FHtTrackedFiles) do
+    if FileExists(FHtTrackedFiles[I]) then
+    begin
+      SetLength(Remaining, Length(Remaining) + 1);
+      Remaining[High(Remaining)] := FHtTrackedFiles[I];
+    end;
+  FHtTrackedFiles := Remaining;
+  UpdateHtDeleteButton;
+  UpdateHtFreeSpace;
+  sbStatus.SimpleText := Format(Localize('Удалено тестовых файлов: %d', 'Test files deleted: %d'), [Deleted]);
 end;
 
 procedure TMainForm.btnSecureEraseClick(Sender: TObject);
@@ -3226,16 +5156,22 @@ begin
     Exit;
   if not FSnapshot.Info.IsNvme then
   begin
-    MessageDlg('Secure Erase в этой версии поддерживается только для NVMe накопителей.',
+    MessageDlg(Localize('Secure Erase в этой версии поддерживается только для NVMe накопителей.',
+      'Secure Erase in this version is supported only for NVMe drives.'),
       mtInformation, [mbOK], 0);
     Exit;
   end;
-  DlgRes := MessageDlg(
+  DlgRes := MessageDlg(Localize(
     'ВНИМАНИЕ! Secure Erase (Format NVM) уничтожит ВСЕ данные на диске:' + sLineBreak +
     FSnapshot.Info.Model + ' (PhysicalDrive' + IntToStr(FSnapshot.Info.Index) + ')' + sLineBreak + sLineBreak +
     'Да = Cryptographic Erase (удаление ключа шифрования)' + sLineBreak +
     'Нет = User Data Erase' + sLineBreak +
     'Отмена = отменить операцию',
+    'WARNING! Secure Erase (Format NVM) will destroy ALL data on the drive:' + sLineBreak +
+    FSnapshot.Info.Model + ' (PhysicalDrive' + IntToStr(FSnapshot.Info.Index) + ')' + sLineBreak + sLineBreak +
+    'Yes = Cryptographic Erase (destroy the encryption key)' + sLineBreak +
+    'No = User Data Erase' + sLineBreak +
+    'Cancel = cancel the operation'),
     mtWarning, [mbYes, mbNo, mbCancel], 0);
   if DlgRes = mrCancel then
     Exit;
@@ -3245,12 +5181,14 @@ begin
     Kind := seUserData;
 
   Input := '';
-  if not InputQuery('Подтверждение Secure Erase',
-    'Введите слово ERASE заглавными буквами для безвозвратного уничтожения данных:', Input) then
+  if not InputQuery(Localize('Подтверждение Secure Erase', 'Secure Erase confirmation'),
+    Localize('Введите слово ERASE заглавными буквами для безвозвратного уничтожения данных:',
+      'Type ERASE in capital letters to destroy the data irreversibly:'), Input) then
     Exit;
   if Input <> 'ERASE' then
   begin
-    MessageDlg('Неверное подтверждение. Операция отменена.', mtWarning, [mbOK], 0);
+    MessageDlg(Localize('Неверное подтверждение. Операция отменена.',
+      'Invalid confirmation. Operation cancelled.'), mtWarning, [mbOK], 0);
     Exit;
   end;
 
@@ -3258,14 +5196,15 @@ begin
   try
     if Dev.NvmeSecureErase(Kind, Err) then
     begin
-      lblEraseInfo.Caption := 'Команда Secure Erase отправлена. Перезагрузите компьютер или переподключите накопитель.';
-      MessageDlg('Команда Secure Erase отправлена. Перезагрузите компьютер или переподключите накопитель.',
-        mtInformation, [mbOK], 0);
+      lblEraseInfo.Caption := Localize(
+        'Команда Secure Erase отправлена. Перезагрузите компьютер или переподключите накопитель.',
+        'Secure Erase command sent. Reboot the computer or reconnect the drive.');
+      MessageDlg(lblEraseInfo.Caption, mtInformation, [mbOK], 0);
     end
     else
     begin
-      lblEraseInfo.Caption := 'Ошибка: ' + Err;
-      MessageDlg('Ошибка Secure Erase: ' + Err, mtError, [mbOK], 0);
+      lblEraseInfo.Caption := Localize('Ошибка: ', 'Error: ') + Err;
+      MessageDlg(Localize('Ошибка Secure Erase: ', 'Secure Erase error: ') + Err, mtError, [mbOK], 0);
     end;
   finally
     Dev.Free;
@@ -3301,7 +5240,7 @@ begin
       if not (ModelSafe[I] in ['A'..'Z', 'a'..'z', '0'..'9', '-', '_']) then
         ModelSafe[I] := '_';
     Dlg.FileName := 'SSD_Report_' + ModelSafe + '_' + FormatDateTime('yyyymmdd_hhnn', Now) + AExt;
-    Dlg.Title := 'Сохранить отчёт SSD Checker';
+    Dlg.Title := Localize('Сохранить отчёт SSD Checker', 'Save SSD Checker report');
     if not Dlg.Execute then
       Exit;
     FileName := Dlg.FileName;
@@ -3312,12 +5251,14 @@ begin
   end;
   try
     SaveReport(FSnapshot, FileName);
-    lblReportPath.Caption := 'Отчёт сохранён: ' + FileName;
-    sbStatus.SimpleText := 'Отчёт сохранён: ' + FileName;
-    MessageDlg('Отчёт сохранён:' + sLineBreak + FileName, mtInformation, [mbOK], 0);
+    lblReportPath.Caption := Localize('Отчёт сохранён: ', 'Report saved: ') + FileName;
+    sbStatus.SimpleText := lblReportPath.Caption;
+    MessageDlg(Localize('Отчёт сохранён:', 'Report saved:') + sLineBreak + FileName,
+      mtInformation, [mbOK], 0);
   except
     on E: Exception do
-      MessageDlg('Не удалось сохранить отчёт: ' + E.Message, mtError, [mbOK], 0);
+      MessageDlg(Localize('Не удалось сохранить отчёт: ', 'Failed to save report: ') + E.Message,
+        mtError, [mbOK], 0);
   end;
 end;
 
@@ -3381,7 +5322,7 @@ begin
   FUpdateManual := AManual;
   btnUpdate.Enabled := False;
   if AManual then
-    sbStatus.SimpleText := 'Проверка обновлений...';
+    sbStatus.SimpleText := Localize('Проверка обновлений...', 'Checking for updates...');
 
   FUpdateThread := TThread.CreateAnonymousThread(
     procedure
@@ -3442,22 +5383,32 @@ begin
   begin
     if AManual then
     begin
-      sbStatus.SimpleText := 'Установлена последняя версия SSD Checker';
-      Msg := 'У вас установлена последняя версия SSD Checker (' + APP_VERSION + ').';
-      MessageBox(Handle, PChar(Msg), 'Обновление SSD Checker', MB_ICONINFORMATION or MB_OK);
+      sbStatus.SimpleText := Localize('Установлена последняя версия SSD Checker',
+        'The latest version of SSD Checker is installed');
+      Msg := Localize('У вас установлена последняя версия SSD Checker (',
+        'You have the latest version of SSD Checker (') + APP_VERSION + ').';
+      MessageBox(Handle, PChar(Msg),
+        PChar(Localize('Обновление SSD Checker', 'SSD Checker Update')),
+        MB_ICONINFORMATION or MB_OK);
     end;
     Exit;
   end;
   if not AManual then
     Exit;
-  sbStatus.SimpleText := 'Не удалось проверить обновления';
+  sbStatus.SimpleText := Localize('Не удалось проверить обновления', 'Failed to check for updates');
   if AError = 'HTTP 404' then
-    Msg := 'Релизы обновлений пока не опубликованы (HTTP 404).' + sLineBreak + sLineBreak +
-      'Страница релизов: ' + APP_RELEASES_URL
+    Msg := Localize('Релизы обновлений пока не опубликованы (HTTP 404).',
+      'No update releases have been published yet (HTTP 404).') + sLineBreak + sLineBreak +
+      Localize('Страница релизов: ', 'Releases page: ') + APP_RELEASES_URL
   else
-    Msg := 'Не удалось проверить обновления: ' + AError + sLineBreak + sLineBreak +
-      'Проверьте подключение к интернету или откройте страницу релизов:' + sLineBreak + APP_RELEASES_URL;
-  MessageBox(Handle, PChar(Msg), 'Обновление SSD Checker', MB_ICONWARNING or MB_OK);
+    Msg := Localize('Не удалось проверить обновления: ', 'Failed to check for updates: ') +
+      AError + sLineBreak + sLineBreak +
+      Localize('Проверьте подключение к интернету или откройте страницу релизов:',
+        'Check the Internet connection or open the releases page:') +
+      sLineBreak + APP_RELEASES_URL;
+  MessageBox(Handle, PChar(Msg),
+    PChar(Localize('Обновление SSD Checker', 'SSD Checker Update')),
+    MB_ICONWARNING or MB_OK);
 end;
 
 procedure TMainForm.HandleUpdateAvailable(const AInfo: TUpdateInfo; AManual: Boolean);
@@ -3467,22 +5418,31 @@ begin
   FinishUpdateWork;
   if AInfo.AssetUrl = '' then
   begin
-    Msg := 'Доступна новая версия SSD Checker: ' + AInfo.Version + sLineBreak +
-      'Текущая версия: ' + APP_VERSION + sLineBreak + sLineBreak +
-      'В релизе нет установочного файла для автообновления.' + sLineBreak +
-      'Открыть страницу релиза в браузере?';
-    if MessageBox(Handle, PChar(Msg), 'Обновление SSD Checker', MB_ICONINFORMATION or MB_YESNO) = IDYES then
+    Msg := Localize('Доступна новая версия SSD Checker: ', 'A new version of SSD Checker is available: ') +
+      AInfo.Version + sLineBreak +
+      Localize('Текущая версия: ', 'Current version: ') + APP_VERSION + sLineBreak + sLineBreak +
+      Localize('В релизе нет установочного файла для автообновления.',
+        'The release has no installer file for automatic update.') + sLineBreak +
+      Localize('Открыть страницу релиза в браузере?', 'Open the release page in a browser?');
+    if MessageBox(Handle, PChar(Msg),
+      PChar(Localize('Обновление SSD Checker', 'SSD Checker Update')),
+      MB_ICONINFORMATION or MB_YESNO) = IDYES then
       OpenUrl(AInfo.ReleaseUrl);
     Exit;
   end;
-  Msg := 'Доступна новая версия SSD Checker: ' + AInfo.Version + sLineBreak +
-    'Текущая версия: ' + APP_VERSION + sLineBreak + sLineBreak +
-    'Скачать и установить обновление сейчас?' + sLineBreak +
-    'Программа закроется, установщик обновит файлы и снова запустит SSD Checker.';
-  if MessageBox(Handle, PChar(Msg), 'Обновление SSD Checker', MB_ICONINFORMATION or MB_YESNO) = IDYES then
+  Msg := Localize('Доступна новая версия SSD Checker: ', 'A new version of SSD Checker is available: ') +
+    AInfo.Version + sLineBreak +
+    Localize('Текущая версия: ', 'Current version: ') + APP_VERSION + sLineBreak + sLineBreak +
+    Localize('Скачать и установить обновление сейчас?', 'Download and install the update now?') + sLineBreak +
+    Localize('Программа закроется, установщик обновит файлы и снова запустит SSD Checker.',
+      'The application will close, the installer will update files and restart SSD Checker.');
+  if MessageBox(Handle, PChar(Msg),
+    PChar(Localize('Обновление SSD Checker', 'SSD Checker Update')),
+    MB_ICONINFORMATION or MB_YESNO) = IDYES then
     StartUpdateDownload(AInfo)
   else
-    sbStatus.SimpleText := 'Обновление отложено: доступна версия ' + AInfo.Version;
+    sbStatus.SimpleText := Localize('Обновление отложено: доступна версия ',
+      'Update postponed: version available ') + AInfo.Version;
 end;
 
 procedure TMainForm.StartUpdateDownload(const AInfo: TUpdateInfo);
@@ -3504,7 +5464,7 @@ begin
   if (TempDir = '') or not DirectoryExists(TempDir) then
     TempDir := ExtractFilePath(ParamStr(0));
   DestPath := IncludeTrailingPathDelimiter(TempDir) + 'SSDChecker-Setup-' + SafeVer + '.exe';
-  sbStatus.SimpleText := 'Загрузка обновления ' + AInfo.Version + '...';
+  sbStatus.SimpleText := Localize('Загрузка обновления ', 'Downloading update ') + AInfo.Version + '...';
 
   FUpdateThread := TThread.CreateAnonymousThread(
     procedure
@@ -3547,14 +5507,19 @@ begin
   FinishUpdateWork;
   if not LaunchInstaller(AInstallerPath, Err) then
   begin
-    sbStatus.SimpleText := 'Не удалось запустить установщик обновления';
-    Msg := 'Не удалось запустить установщик обновления: ' + Err + sLineBreak + sLineBreak +
-      'Установщик сохранён: ' + AInstallerPath + sLineBreak +
-      'Запустите его вручную.';
-    MessageBox(Handle, PChar(Msg), 'Обновление SSD Checker', MB_ICONERROR or MB_OK);
+    sbStatus.SimpleText := Localize('Не удалось запустить установщик обновления',
+      'Failed to launch the update installer');
+    Msg := Localize('Не удалось запустить установщик обновления: ', 'Failed to launch the update installer: ') +
+      Err + sLineBreak + sLineBreak +
+      Localize('Установщик сохранён: ', 'Installer saved: ') + AInstallerPath + sLineBreak +
+      Localize('Запустите его вручную.', 'Run it manually.');
+    MessageBox(Handle, PChar(Msg),
+      PChar(Localize('Обновление SSD Checker', 'SSD Checker Update')),
+      MB_ICONERROR or MB_OK);
     Exit;
   end;
-  sbStatus.SimpleText := 'Запуск установщика обновления ' + AVersion + '...';
+  sbStatus.SimpleText := Localize('Запуск установщика обновления ', 'Launching update installer ') +
+    AVersion + '...';
   Close;
 end;
 
@@ -3563,11 +5528,15 @@ var
   Msg: string;
 begin
   FinishUpdateWork;
-  sbStatus.SimpleText := 'Ошибка загрузки обновления';
-  Msg := 'Не удалось загрузить обновление: ' + AError + sLineBreak + sLineBreak +
-    'Попробуйте позже или скачайте установщик со страницы релизов:' + sLineBreak +
+  sbStatus.SimpleText := Localize('Ошибка загрузки обновления', 'Update download error');
+  Msg := Localize('Не удалось загрузить обновление: ', 'Failed to download the update: ') + AError +
+    sLineBreak + sLineBreak +
+    Localize('Попробуйте позже или скачайте установщик со страницы релизов:',
+      'Try again later or download the installer from the releases page:') + sLineBreak +
     APP_RELEASES_URL;
-  MessageBox(Handle, PChar(Msg), 'Обновление SSD Checker', MB_ICONERROR or MB_OK);
+  MessageBox(Handle, PChar(Msg),
+    PChar(Localize('Обновление SSD Checker', 'SSD Checker Update')),
+    MB_ICONERROR or MB_OK);
 end;
 
 end.

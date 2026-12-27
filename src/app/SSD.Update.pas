@@ -8,10 +8,10 @@ interface
 
 uses
   System.SysUtils, System.Classes, System.JSON, System.Net.HttpClient,
-  System.Net.URLClient, Winapi.Windows, Winapi.ShellAPI;
+  System.Net.URLClient, Winapi.Windows, Winapi.ShellAPI, SSD.I18n;
 
 const
-  APP_VERSION = '1.1.6';
+  APP_VERSION = '1.2.0';
   GITHUB_OWNER = 'skatenok';
   GITHUB_REPO = 'SSDChecker';
   GITHUB_USER_URL = 'https://github.com/skatenok';
@@ -41,18 +41,19 @@ procedure OpenUrl(const AUrl: string);
 implementation
 
 const
-  ApiMirrors: array[0..3] of string = (
+  ApiMirrors: array[0..2] of string = (
     'https://api.github.com',
     'https://gh-proxy.com/https://api.github.com',
-    'https://gh-proxy.org/https://api.github.com',
-    'https://v6.gh-proxy.com/https://api.github.com'
+    'https://gh-proxy.org/https://api.github.com'
   );
-  DownloadMirrors: array[0..3] of string = (
+  DownloadMirrors: array[0..2] of string = (
     '',
     'https://gh-proxy.com/',
-    'https://gh-proxy.org/',
-    'https://v6.gh-proxy.com/'
+    'https://gh-proxy.org/'
   );
+  DownloadAttemptsPerMirror = 2;
+  DownloadConnectTimeoutMs = 5000;
+  DownloadResponseTimeoutMs = 30000;
 
 function StripVersionPrefix(const S: string): string;
 begin
@@ -181,20 +182,22 @@ begin
   RootVal := TJSONObject.ParseJSONValue(AContent);
   if RootVal = nil then
   begin
-    AError := 'Некорректный JSON от сервера обновлений';
+    AError := Localize('Некорректный JSON от сервера обновлений', 'Invalid JSON from the update server');
     Exit;
   end;
   try
     if not (RootVal is TJSONObject) then
     begin
-      AError := 'Неожиданный формат ответа сервера обновлений';
+      AError := Localize('Неожиданный формат ответа сервера обновлений',
+        'Unexpected response format from the update server');
       Exit;
     end;
     RootObj := TJSONObject(RootVal);
     AInfo.TagName := JsonStr(RootObj, 'tag_name', '');
     if AInfo.TagName = '' then
     begin
-      AError := 'В ответе нет номера версии релиза';
+      AError := Localize('В ответе нет номера версии релиза',
+        'The response does not contain a release version number');
       Exit;
     end;
     AInfo.Version := StripVersionPrefix(AInfo.TagName);
@@ -262,7 +265,7 @@ var
 begin
   AInfo := Default(TUpdateInfo);
   Result := False;
-  LastError := 'Сервер обновлений недоступен';
+  LastError := Localize('Сервер обновлений недоступен', 'The update server is unreachable');
   for I := 0 to High(ApiMirrors) do
   begin
     Url := ApiMirrors[I] + '/repos/' + GITHUB_OWNER + '/' + GITHUB_REPO + '/releases/latest';
@@ -314,8 +317,8 @@ end;
 function DownloadUpdate(const AInfo: TUpdateInfo; const AUserAgent, ADestFile: string;
   out AError: string): Boolean;
 var
-  I: Integer;
-  Url, Tmp, LastError: string;
+  I, Attempt: Integer;
+  Url, Tmp, LastError, AttemptError: string;
   Client: THttpClient;
   Resp: IHTTPResponse;
   FS: TFileStream;
@@ -326,7 +329,8 @@ begin
   LastError := '';
   if AInfo.AssetUrl = '' then
   begin
-    AError := 'В релизе нет установочного файла для автоматического обновления';
+    AError := Localize('В релизе нет установочного файла для автоматического обновления',
+      'The release has no installer file for automatic update');
     Exit;
   end;
   ForceDirectories(ExtractFileDir(ADestFile));
@@ -334,52 +338,61 @@ begin
   for I := 0 to High(DownloadMirrors) do
   begin
     Url := DownloadMirrors[I] + AInfo.AssetUrl;
-    if FileExists(Tmp) then
-      DeleteFile(PChar(Tmp));
-    if FileExists(ADestFile) then
-      DeleteFile(PChar(ADestFile));
-    Client := THttpClient.Create;
-    try
-      Client.ConnectionTimeout := 6000;
-      Client.ResponseTimeout := 30000;
-      Client.UserAgent := AUserAgent;
-      Client.HandleRedirects := True;
+    for Attempt := 1 to DownloadAttemptsPerMirror do
+    begin
+      if FileExists(Tmp) then
+        DeleteFile(PChar(Tmp));
+      if FileExists(ADestFile) then
+        DeleteFile(PChar(ADestFile));
+      AttemptError := '';
+      Client := THttpClient.Create;
       try
-        FS := TFileStream.Create(Tmp, fmCreate);
+        Client.ConnectionTimeout := DownloadConnectTimeoutMs;
+        Client.ResponseTimeout := DownloadResponseTimeoutMs;
+        Client.UserAgent := AUserAgent;
+        Client.HandleRedirects := True;
         try
-          Resp := Client.Get(Url, FS);
-          StatusCode := Resp.StatusCode;
-          Resp := nil;
-        finally
-          // Close the file before validation: IsValidPeFile opens it for
-          // reading, and fmCreate keeps it exclusively locked.
-          FS.Free;
-        end;
+          FS := TFileStream.Create(Tmp, fmCreate);
+          try
+            Resp := Client.Get(Url, FS);
+            StatusCode := Resp.StatusCode;
+            Resp := nil;
+          finally
+            // Close the file before validation: IsValidPeFile opens it for
+            // reading, and fmCreate keeps it exclusively locked.
+            FS.Free;
+          end;
 
-        if StatusCode <> 200 then
-          LastError := Format('HTTP %d', [StatusCode])
-        else if not IsValidPeFile(Tmp, AInfo.AssetSize) then
-          LastError := 'Загруженный файл повреждён или не является установщиком'
-        else if MoveFileEx(PChar(Tmp), PChar(ADestFile), MOVEFILE_REPLACE_EXISTING) then
-        begin
-          Result := True;
-          Exit;
-        end
-        else
-          LastError := 'Не удалось сохранить установщик: ' + SysErrorMessage(GetLastError);
-      except
-        on E: Exception do
-          LastError := E.Message;
+          if StatusCode <> 200 then
+            AttemptError := Format('HTTP %d', [StatusCode])
+          else if not IsValidPeFile(Tmp, AInfo.AssetSize) then
+            AttemptError := Localize('Загруженный файл повреждён или не является установщиком',
+              'The downloaded file is corrupted or is not an installer')
+          else if MoveFileEx(PChar(Tmp), PChar(ADestFile), MOVEFILE_REPLACE_EXISTING) then
+          begin
+            Result := True;
+            Exit;
+          end
+          else
+            AttemptError := Localize('Не удалось сохранить установщик: ',
+              'Failed to save the installer: ') + SysErrorText(GetLastError);
+        except
+          on E: Exception do
+            AttemptError := E.Message;
+        end;
+      finally
+        Client.Free;
       end;
-    finally
-      Client.Free;
+      if AttemptError <> '' then
+        LastError := AttemptError;
     end;
   end;
   if FileExists(Tmp) then
     DeleteFile(PChar(Tmp));
   AError := LastError;
   if AError = '' then
-    AError := 'Не удалось загрузить обновление ни с одного зеркала';
+    AError := Localize('Не удалось загрузить обновление ни с одного зеркала',
+      'Failed to download the update from any mirror');
 end;
 
 function LaunchInstaller(const AInstallerPath: string; out AError: string): Boolean;
@@ -400,7 +413,7 @@ begin
   SE.nShow := SW_HIDE;
   if not ShellExecuteEx(@SE) then
   begin
-    AError := SysErrorMessage(GetLastError);
+    AError := SysErrorText(GetLastError);
     Exit;
   end;
   if SE.hProcess <> 0 then

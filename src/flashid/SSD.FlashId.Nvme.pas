@@ -25,7 +25,7 @@ function ReadNvmeFlashId(Dev: TStorageDevice; const AInfo: TNvmeIdentifyInfo;
 implementation
 
 uses
-  SSD.FlashId.Common, SSD.Utils;
+  SSD.FlashId.Common, SSD.Utils, SSD.I18n;
 
 procedure PutLe32(var B: TBytes; AOffset: Integer; AValue: Cardinal);
 begin
@@ -326,7 +326,8 @@ begin
   end;
   if not BytesContainAscii(SysInfo, 'PhIsOnNo') then
   begin
-    ARes.Error := 'Phison system info: сигнатура PhIsOnNo не найдена';
+    ARes.Error := Localize('Phison system info: сигнатура PhIsOnNo не найдена',
+      'Phison system info: PhIsOnNo signature not found');
     Exit;
   end;
   ARes.ControllerName := PhisonControllerName(SysInfo);
@@ -584,7 +585,7 @@ begin
         ARes.ControllerName := 'RTS5762/63';
       Exit(True);
     end;
-    LastErr := 'Realtek: банки Flash ID не найдены';
+    LastErr := Localize('Realtek: банки Flash ID не найдены', 'Realtek: no Flash ID banks found');
   end;
   ARes.Error := LastErr;
 end;
@@ -609,7 +610,8 @@ begin
   end;
   if not (BytesStartWith(Fw, 'DM1160') or BytesStartWith(Fw, 'DM1140')) then
   begin
-    ARes.Error := 'Marvell: сигнатура DM1160/DM1140 не найдена';
+    ARes.Error := Localize('Marvell: сигнатура DM1160/DM1140 не найдена',
+      'Marvell: DM1160/DM1140 signature not found');
     Exit;
   end;
   Name := '';
@@ -678,7 +680,7 @@ begin
   end;
   if Length(Buf) < $630 then
   begin
-    ARes.Error := 'Innogrit: короткий ответ';
+    ARes.Error := Localize('Innogrit: короткий ответ', 'Innogrit: short response');
     Exit;
   end;
   Did := Le16(Buf, $62E);
@@ -785,15 +787,21 @@ begin
   begin
     Vendor := NvmeVendorName(AInfo.VID, AInfo.SSVID);
     if Vendor <> '' then
-      ARes.ControllerName := Vendor + ' NVMe (закрытый контроллер, не поддерживается)'
+      ARes.ControllerName := Vendor + Localize(' NVMe (закрытый контроллер, не поддерживается)',
+        ' NVMe (proprietary controller, not supported)')
     else
-      ARes.ControllerName := Format('NVMe (VID 0x%.4X, SSVID 0x%.4X, не поддерживается)',
+      ARes.ControllerName := Format(Localize('NVMe (VID 0x%.4X, SSVID 0x%.4X, не поддерживается)',
+        'NVMe (VID 0x%.4X, SSVID 0x%.4X, not supported)'),
         [AInfo.VID, AInfo.SSVID]);
     if Vendor <> '' then
-      ARes.Error := Format('Контроллер NVMe не определён: %s (VID 0x%.4X, SSVID 0x%.4X). Поддерживаются: SMI, Phison, Maxio, Realtek, Marvell, Innogrit, Tenafe.',
+      ARes.Error := Format(Localize(
+        'Контроллер NVMe не определён: %s (VID 0x%.4X, SSVID 0x%.4X). Поддерживаются: SMI, Phison, Maxio, Realtek, Marvell, Innogrit, Tenafe.',
+        'NVMe controller not determined: %s (VID 0x%.4X, SSVID 0x%.4X). Supported: SMI, Phison, Maxio, Realtek, Marvell, Innogrit, Tenafe.'),
         [Vendor, AInfo.VID, AInfo.SSVID])
     else
-      ARes.Error := Format('Контроллер NVMe не определён (VID 0x%.4X, SSVID 0x%.4X). Поддерживаются: SMI, Phison, Maxio, Realtek, Marvell, Innogrit, Tenafe.',
+      ARes.Error := Format(Localize(
+        'Контроллер NVMe не определён (VID 0x%.4X, SSVID 0x%.4X). Поддерживаются: SMI, Phison, Maxio, Realtek, Marvell, Innogrit, Tenafe.',
+        'NVMe controller not determined (VID 0x%.4X, SSVID 0x%.4X). Supported: SMI, Phison, Maxio, Realtek, Marvell, Innogrit, Tenafe.'),
         [AInfo.VID, AInfo.SSVID]);
     Exit(False);
   end;
@@ -815,7 +823,7 @@ begin
   else
   begin
     ARes.Family := Family;
-    ARes.Error := 'Неизвестный тип контроллера: ' + Family;
+    ARes.Error := Localize('Неизвестный тип контроллера: ', 'Unknown controller type: ') + Family;
     Result := False;
   end;
 end;

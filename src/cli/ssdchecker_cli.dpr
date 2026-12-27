@@ -51,7 +51,7 @@ begin
   OutLn('  ssdchecker_cli report <N> <файл.html|json|md>');
   OutLn('  ssdchecker_cli erase <N> --kind=user|crypto --confirm=ERASE');
   Writeln;
-  OutLn('<N> — номер PhysicalDrive (см. list). Для чтения SMART/Flash ID нужны права администратора.');
+  OutLn('<N> — номер PhysicalDrive (см. list). Для SMART/Flash ID обычно нужны права администратора; USB-флешки могут не поддерживать эти команды.');
 end;
 
 function FindDrive(const AIndex: Integer): TDriveInfo;
@@ -152,7 +152,12 @@ begin
       OutLn('NVMe Health: ' + S.NvmeHealth.ErrorMessage);
     if S.Smart.ErrorMessage <> '' then
       OutLn('ATA SMART: ' + S.Smart.ErrorMessage);
-    OutLn('SMART/Health недоступен (нужны права администратора).');
+    if Pos('Отказано в доступе', S.NvmeHealth.ErrorMessage + S.Smart.ErrorMessage) > 0 then
+      OutLn('SMART/Health недоступен: нужны права администратора.')
+    else if (S.NvmeHealth.ErrorMessage = '') and (S.Smart.ErrorMessage = '') then
+      OutLn('SMART/Health недоступен.')
+    else
+      OutLn('SMART/Health недоступен: контроллер не поддерживает команду.');
   end;
 end;
 

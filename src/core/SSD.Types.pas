@@ -28,6 +28,8 @@ type
     SizeBytes: Int64;
     SectorSize: Cardinal;
     IsSsd: Boolean;
+    IsFlash: Boolean;
+    IsMemoryCard: Boolean;
     IsNvme: Boolean;
   end;
 
@@ -134,6 +136,29 @@ type
     Raw: string;
   end;
 
+  TUsbPassport = record
+    Available: Boolean;
+    IsUsb: Boolean;
+    HasVidPid: Boolean;
+    Vid: Word;
+    Pid: Word;
+    VendorName: string;
+    ControllerHint: string;
+    DeviceName: string;
+    SpeedCode: Integer;
+    SpeedText: string;
+    ScsiInquiryOk: Boolean;
+    ScsiVendor: string;
+    ScsiProduct: string;
+    ScsiRevision: string;
+    ScsiVersion: Byte;
+    ScsiError: string;
+    VpdSupportedPages: string;
+    VpdSerial: string;
+    VpdIdentifiers: string;
+    VpdError: string;
+  end;
+
   TTrimInfo = record
     Available: Boolean;
     Supported: Boolean;
@@ -196,6 +221,9 @@ function HealthLevelText(ALevel: THealthLevel): string;
 
 implementation
 
+uses
+  SSD.I18n;
+
 function BusFromOrdinal(AValue: Cardinal): TDriveBus;
 begin
   if AValue <= Ord(High(TDriveBus)) then
@@ -207,11 +235,11 @@ end;
 function HealthLevelText(ALevel: THealthLevel): string;
 begin
   case ALevel of
-    hlGood: Result := 'Хорошо';
-    hlWarning: Result := 'Внимание';
-    hlBad: Result := 'Критично';
+    hlGood: Result := Localize('Хорошо', 'Good');
+    hlWarning: Result := Localize('Внимание', 'Warning');
+    hlBad: Result := Localize('Критично', 'Critical');
   else
-    Result := 'Нет данных';
+    Result := Localize('Нет данных', 'No data');
   end;
 end;
 

@@ -71,7 +71,7 @@ function MakeFlashBank(ABankNum: Integer; const AFlashId: TBytes): TFlashBank;
 implementation
 
 uses
-  System.IOUtils, SSD.Utils;
+  System.IOUtils, SSD.Utils, SSD.I18n;
 
 function MakeFlashBank(ABankNum: Integer; const AFlashId: TBytes): TFlashBank;
 var
@@ -165,11 +165,11 @@ begin
   Clear;
   try
     if not TFile.Exists(FileName) then
-      raise Exception.Create('Файл базы NAND не найден: ' + FileName);
+      raise Exception.Create(Localize('Файл базы NAND не найден: ', 'NAND database file not found: ') + FileName);
     Text := LoadTextUtf8(FileName);
     RootVal := TJSONObject.ParseJSONValue(Text);
     if RootVal = nil then
-      raise Exception.Create('Некорректный JSON в базе NAND');
+      raise Exception.Create(Localize('Некорректный JSON в базе NAND', 'Invalid JSON in the NAND database'));
     try
       Root := RootVal as TJSONObject;
       FVersion := Root.GetValue('version').Value;
@@ -269,7 +269,8 @@ begin
   FileName := FindDataFile('nand_db.json');
   if FileName = '' then
   begin
-    FError := 'Файл data\nand_db.json не найден рядом с программой';
+    FError := Localize('Файл data\nand_db.json не найден рядом с программой',
+      'File data\nand_db.json was not found next to the application');
     FLoaded := False;
     Exit(False);
   end;

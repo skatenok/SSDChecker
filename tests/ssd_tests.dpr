@@ -13,9 +13,10 @@ uses
   SSD.NandDb,
   SSD.Smart,
   SSD.Benchmark,
+  SSD.H2Test,
   SSD.Service,
   SSD.Report,
-  SSD.Crypto.Aes, SSD.PhisonS17, SSD.FlashId.Sata;
+  SSD.Crypto.Aes, SSD.PhisonS17, SSD.FlashId.Sata, SSD.Platform, SSD.FlashId, SSD.UsbDb, SSD.I18n;
 
 var
   Passed, Failed: Integer;
@@ -322,6 +323,39 @@ begin
   Check(Id.TrimSupported and Id.DeterministicTrim and Id.Lba48, 'trim/deterministic/lba48 bits');
 end;
 
+procedure TestSmartHelp;
+var
+  OldLang: TUiLanguage;
+begin
+  WriteLn('SMART attribute help texts');
+  OldLang := CurrentUiLanguage;
+  try
+    CurrentUiLanguage := ulRussian;
+    Check((Pos('время работы', AtaAttrHelp(9)) > 0) and
+      (Pos('износ', AtaAttrHelp(233)) > 0) and
+      (Pos('ресурс', NvmeHealthFieldHelp(3)) > 0) and
+      (Pos('Host Memory Buffer', NvmeHealthFieldHelp(16)) > 0),
+      'Russian SMART help texts');
+    Check((Pos('НЕ износ SSD', AtaAttrHelp(199)) > 0) and
+      (Pos('SATA-кабель', AtaAttrHelp(199)) > 0) and
+      (Pos('резервную копию', AtaAttrHelp(197)) > 0) and
+      (Pos('резервную копию', NvmeHealthFieldHelp(12)) > 0),
+      'Russian error explanations');
+    CurrentUiLanguage := ulEnglish;
+    Check((Pos('powered on', AtaAttrHelp(9)) > 0) and
+      (Pos('wear', AtaAttrHelp(233)) > 0) and
+      (Pos('endurance', NvmeHealthFieldHelp(3)) > 0),
+      'English SMART help texts');
+    Check((Pos('NOT SSD wear', AtaAttrHelp(199)) > 0) and
+      (Pos('SATA cable', AtaAttrHelp(199)) > 0) and
+      (Pos('ack up', AtaAttrHelp(197)) > 0) and
+      (Pos('ack up', NvmeHealthFieldHelp(12)) > 0),
+      'English error explanations');
+  finally
+    CurrentUiLanguage := OldLang;
+  end;
+end;
+
 procedure TestBenchmarkFile;
 var
   Cfg: TBenchConfig;
@@ -342,6 +376,93 @@ begin
   Check(Res.Ok, 'benchmark completed: ' + Res.ErrorMessage);
   Check(Res.Operations > 0, 'operations > 0');
   Check(not FileExists(Path), 'temporary file removed');
+end;
+
+procedure TestH2Test;
+var
+  Dir, Err: string;
+  FreeBytes: UInt64;
+  Cfg: TH2TestConfig;
+  Res: TH2TestResult;
+  Samples, Deleted, I: Integer;
+  Sizes: TArray<UInt64>;
+  Total, Sum: UInt64;
+  Files: TArray<string>;
+begin
+  WriteLn('H2Test sequential write/verify (1 MB)');
+  Res := Default(TH2TestResult);
+  Check(H2TestPlanBytes(1024 * 1024 * 1024, 0, 1024 * 1024) =
+    1024 * 1024 * 1024 - H2TEST_RESERVE_BYTES, 'plan uses reserve of 16 MB');
+  Check(H2TestPlanBytes(1024 * 1024 * 1024, 100, 1024 * 1024) =
+    100 * 1024 * 1024, 'plan respects limit 100 MB');
+
+  Sizes := H2TestPlanFileSizes(100 * 1024 * 1024, 0, 1024 * 1024);
+  Check((Length(Sizes) = 1) and (Sizes[0] = 100 * 1024 * 1024),
+    'unlimited file size writes one file');
+  Sizes := H2TestPlanFileSizes(100 * 1024 * 1024, 40 * 1024 * 1024, 1024 * 1024);
+  Sum := 0;
+  for I := 0 to High(Sizes) do
+  begin
+    Inc(Sum, Sizes[I]);
+    Check(Sizes[I] <= 40 * 1024 * 1024, 'split file fits FS limit');
+  end;
+  Check((Length(Sizes) = 3) and (Sum = 100 * 1024 * 1024),
+    '100 MB split into three balanced files');
+  Total := UInt64(7900) * 1024 * 1024;
+  Sizes := H2TestPlanFileSizes(Total, UInt64(4) * 1024 * 1024 * 1024 - 1,
+    1024 * 1024);
+  Check((Length(Sizes) = 2) and (Sizes[0] + Sizes[1] = Total),
+    'FAT32 7.9 GB is split into two files');
+  Check((Sizes[0] <= UInt64(4) * 1024 * 1024 * 1024 - 1) and
+    (Sizes[1] <= UInt64(4) * 1024 * 1024 * 1024 - 1),
+    'FAT32 files stay below 4 GB limit');
+  Sizes := H2TestPlanFileSizes(10 * 1024 * 1024 + 12345, 4 * 1024 * 1024,
+    1024 * 1024);
+  Check((Length(Sizes) = 3) and (Sizes[0] = 4 * 1024 * 1024) and
+    (Sizes[1] = 3 * 1024 * 1024) and (Sizes[2] = 3 * 1024 * 1024),
+    'file plan is block-aligned');
+  Check(H2TestIsTestFileName('ssdchecker_h2test_20261225_000001_001.bin'),
+    'own test file prefix recognized');
+  Check(not H2TestIsTestFileName('important.bin'), 'foreign file ignored');
+
+  Dir := IncludeTrailingPathDelimiter(GetEnvironmentVariable('TEMP')) +
+    'ssdchecker_test_h2_' + IntToStr(GetCurrentProcessId);
+  ForceDirectories(Dir);
+  try
+    Check(H2TestGetFreeBytes(Dir, FreeBytes, Err) and (FreeBytes > 1024 * 1024),
+      'free space available: ' + Err);
+    Cfg := Default(TH2TestConfig);
+    Cfg.Folder := Dir;
+    Cfg.LimitMB := 1;
+    Cfg.BlockSize := H2TEST_DEFAULT_BLOCK;
+    Samples := 0;
+    Res := RunH2Test(Cfg,
+      procedure(const ASample: TH2TestSample; APhase: TH2TestPhase;
+        ADoneBytes, ATotalBytes: UInt64; AElapsedSec: Double)
+      begin
+        Inc(Samples);
+      end,
+      nil, nil);
+    Check(Res.Ok and (not Res.Cancelled), 'write/verify completed: ' + Res.ErrorMessage);
+    Check(Res.TotalBytes = 1024 * 1024, 'planned size is 1 MB');
+    Check(Length(Res.Files) = 1, 'one test file created');
+    Check(Res.VerifiedBytes = Res.TotalBytes, 'all bytes read back');
+    Check((Res.ErrorCount = 0) and (Res.FirstError = ''), 'no data mismatches');
+    Check(Samples > 0, 'speed samples emitted');
+    Files := H2TestFindFiles(Dir);
+    Check(Length(Files) = 1, 'created file left for user deletion');
+    Check(H2TestDeleteFiles(Files, Deleted, Err) and (Deleted = 1),
+      'test file deleted: ' + Err);
+    Check(Length(H2TestFindFiles(Dir)) = 0, 'folder has no test files after delete');
+  finally
+    Files := H2TestFindFiles(Dir);
+    if Length(Files) > 0 then
+      H2TestDeleteFiles(Files, Deleted, Err);
+    for I := 0 to High(Res.Files) do
+      if FileExists(Res.Files[I]) then
+        System.SysUtils.DeleteFile(Res.Files[I]);
+    RemoveDir(Dir);
+  end;
 end;
 
 procedure TestReport;
@@ -417,6 +538,183 @@ begin
       'unsupported NAND Flash overview: ' + Found);
   finally
     S.Free;
+  end;
+end;
+
+procedure TestUsbMessages;
+var
+  S: TDriveSnapshot;
+  Info: TDriveInfo;
+  Kv: TKeyValueArray;
+  I: Integer;
+  Identify, Summary, UsbVid, UsbSpeed, UsbVendor, UsbController,
+    ScsiInq, ScsiVpd: string;
+  Guess: TUsbControllerGuess;
+  Db: TNandDatabase;
+  Dev: TStorageDevice;
+  Reader: TFlashIdReader;
+  FRes: TFlashIdResult;
+  Data: TBytes;
+  V, D: Word;
+  Vendor, Product, Rev: string;
+  Ver, DevType: Byte;
+  Function MakeInquiry: TBytes;
+  var
+    J: Integer;
+    S: AnsiString;
+  begin
+    SetLength(Result, 36);
+    FillChar(Result[0], 36, 0);
+    Result[2] := 4;
+    S := 'NETAC   ';
+    for J := 0 to 7 do
+      Result[8 + J] := Ord(S[J + 1]);
+    S := 'OnlyDisk        ';
+    for J := 0 to 15 do
+      Result[16 + J] := Ord(S[J + 1]);
+    S := '3.20';
+    for J := 0 to 3 do
+      Result[32 + J] := Ord(S[J + 1]);
+  end;
+begin
+  WriteLn('USB flash diagnostics messages');
+  Check(UsbSpeedDisplay(2).Contains('480'), 'USB High-Speed is 480 Mbit/s: ' + UsbSpeedDisplay(2));
+  Check(UsbSpeedDisplay(3).Contains('5 Гбит'), 'USB SuperSpeed is 5 Gbit/s: ' + UsbSpeedDisplay(3));
+  Check(UsbSpeedDisplay(4).Contains('10 Гбит'), 'USB SuperSpeed+ is 10 Gbit/s: ' + UsbSpeedDisplay(4));
+  Check(ParseUsbInstanceVidPid('USB\VID_0DD8&PID_3801\FC0337D111EEE', V, D) and
+    (V = $0DD8) and (D = $3801), 'USB VID/PID parsed from instance id');
+  Check(not ParseUsbInstanceVidPid('USBSTOR\DISK&VEN_NETAC&PROD_ONLYDISK', V, D),
+    'USBSTOR id is not treated as USB VID/PID');
+  Guess := GuessUsbController($0DD8, $3801);
+  Check(Guess.Known and Guess.VendorName.Contains('Netac') and
+    Guess.ControllerHint.Contains('FC3379'),
+    'USB DB Netac 0DD8:3801 -> FirstChip hint: ' + Guess.ControllerHint);
+  Guess := GuessUsbController($05E3, $0764);
+  Check(Guess.Known and Guess.VendorName.Contains('Genesys') and
+    Guess.ControllerHint.Contains('Card Reader'),
+    'USB DB Genesys 05E3:0764 -> card reader hint: ' + Guess.ControllerHint);
+  Guess := GuessUsbController($090C, $9999);
+  Check(Guess.Known and Guess.VendorName.Contains('Silicon Motion') and
+    Guess.ControllerHint.Contains('SMI'),
+    'USB DB VID 090C -> SMI family hint: ' + Guess.ControllerHint);
+  Guess := GuessUsbController($FFFF, $FFFF, 'Generic MassStorageClass');
+  Check((not Guess.Known) and Guess.VendorName.Contains('неизвестный') and
+    Guess.ControllerHint.Contains('Generic USB Mass Storage'),
+    'USB DB unknown VID/PID fallback: ' + Guess.VendorName + ' / ' + Guess.ControllerHint);
+  Data := MakeInquiry;
+  Check(ParseScsiInquiry(Data, Vendor, Product, Rev, Ver, DevType) and
+    (Vendor = 'NETAC') and (Product = 'OnlyDisk') and (Rev = '3.20') and (Ver = 4),
+    'SCSI INQUIRY parsed: ' + Vendor + '/' + Product + '/' + Rev);
+  Check(ParseScsiVpdSupported(BytesOf([0, 0, 0, 3, $00, $80, $83])) = '00 80 83',
+    'SCSI VPD supported pages parsed');
+  Check(ParseScsiVpdSerial(BytesOf([0, $80, 0, 4, Ord('A'), Ord('B'), Ord('C'), 32])) = 'ABC',
+    'SCSI VPD page 0x80 serial parsed');
+  Data := BytesOf([0, $83, 0, 12, 2, 8, 0, 8, Ord('N'), Ord('A'), Ord('N'), Ord('D'),
+    Ord('1'), Ord('2'), Ord('3'), Ord('4')]);
+  Check((Pos('SCSI name', ParseScsiVpdIdentifiers(Data)) > 0) and
+    (Pos('NAND1234', ParseScsiVpdIdentifiers(Data)) > 0),
+    'SCSI VPD page 0x83 identifier parsed: ' + ParseScsiVpdIdentifiers(Data));
+
+  Info := Default(TDriveInfo);
+  Info.Model := 'Netac OnlyDisk';
+  Info.Bus := dbUsb;
+  Info.MediaType := 'Flash';
+  Info.IsFlash := True;
+  S := TDriveSnapshot.Create(Info);
+  try
+    S.AtaId.ErrorMessage := 'ATA 0xEC: Такой запрос не поддерживается (код 50) | SCSI: status=0x02';
+    S.Smart.ErrorMessage := 'ATA 0xB0: Такой запрос не поддерживается (код 50)';
+    S.UsbPassport.IsUsb := True;
+    S.UsbPassport.Available := True;
+    S.UsbPassport.HasVidPid := True;
+    S.UsbPassport.Vid := $0DD8;
+    S.UsbPassport.Pid := $3801;
+    Guess := GuessUsbController($0DD8, $3801);
+    S.UsbPassport.VendorName := Guess.VendorName;
+    S.UsbPassport.ControllerHint := Guess.ControllerHint;
+    S.UsbPassport.SpeedText := UsbSpeedDisplay(2);
+    S.UsbPassport.ScsiInquiryOk := True;
+    S.UsbPassport.ScsiVendor := 'NETAC';
+    S.UsbPassport.ScsiProduct := 'OnlyDisk';
+    S.UsbPassport.ScsiRevision := '3.20';
+    S.UsbPassport.ScsiVersion := 4;
+    S.UsbPassport.VpdSupportedPages := '00 80 83';
+    S.UsbPassport.VpdSerial := 'FC0337D111EEE';
+    S.UsbPassport.VpdIdentifiers := '[SCSI name] NAND1234';
+    Kv := BuildOverviewKV(S);
+    Identify := '';
+    UsbVid := '';
+    UsbVendor := '';
+    UsbController := '';
+    UsbSpeed := '';
+    ScsiInq := '';
+    ScsiVpd := '';
+    for I := 0 to High(Kv) do
+    begin
+      if Kv[I].Key = 'Identify' then Identify := Kv[I].Value;
+      if Kv[I].Key = 'USB VID / PID' then UsbVid := Kv[I].Value;
+      if Kv[I].Key = 'USB производитель' then UsbVendor := Kv[I].Value;
+      if Kv[I].Key = 'USB контроллер (предположение)' then UsbController := Kv[I].Value;
+      if Kv[I].Key = 'USB скорость' then UsbSpeed := Kv[I].Value;
+      if Kv[I].Key = 'SCSI INQUIRY' then ScsiInq := Kv[I].Value;
+      if Kv[I].Key = 'SCSI VPD' then ScsiVpd := Kv[I].Value;
+    end;
+    Check((Pos('USB-накопитель', Identify) > 0) and
+      (Pos('нужны права', Identify) = 0),
+      'USB Identify does not blame admin rights: ' + Identify);
+    Check(UsbVid = '0x0DD8 / 0x3801', 'USB passport VID/PID row: ' + UsbVid);
+    Check((Pos('Netac', UsbVendor) > 0) and (Pos('FC3379', UsbController) > 0),
+      'USB passport vendor/controller guess rows: ' + UsbVendor + ' / ' + UsbController);
+    Check(Pos('480', UsbSpeed) > 0, 'USB passport speed row: ' + UsbSpeed);
+    Check((Pos('NETAC OnlyDisk 3.20', ScsiInq) > 0) and (Pos('SCSI version 4', ScsiInq) > 0),
+      'USB passport SCSI INQUIRY row: ' + ScsiInq);
+    Check((Pos('00 80 83', ScsiVpd) > 0) and (Pos('S/N: FC0337D111EEE', ScsiVpd) > 0) and
+      (Pos('ID: [SCSI name] NAND1234', ScsiVpd) > 0),
+      'USB passport SCSI VPD row: ' + ScsiVpd);
+    Summary := BuildSummaryText(S);
+    Check((Pos('USB-накопитель', Summary) > 0) and
+      (Pos('запустите программу от имени администратора', LowerCase(Summary)) = 0),
+      'USB summary does not demand admin rights');
+  finally
+    S.Free;
+  end;
+
+  Info := Default(TDriveInfo);
+  Info.Model := 'SATA SSD';
+  Info.Bus := dbSata;
+  S := TDriveSnapshot.Create(Info);
+  try
+    S.AtaId.ErrorMessage :=
+      'ATA 0xEC: Отказано в доступе. Запустите программу от имени администратора (код 5). | SCSI: ...';
+    Kv := BuildOverviewKV(S);
+    Identify := '';
+    for I := 0 to High(Kv) do
+      if Kv[I].Key = 'Identify' then
+        Identify := Kv[I].Value;
+    Check(Pos('Отказано в доступе', Identify) > 0,
+      'access denied Identify reports admin rights: ' + Identify);
+  finally
+    S.Free;
+  end;
+
+  Info := Default(TDriveInfo);
+  Info.Model := 'Netac OnlyDisk';
+  Info.Bus := dbUsb;
+  Info.MediaType := 'Flash';
+  Info.IsFlash := True;
+  Db := TNandDatabase.Create;
+  Dev := TStorageDevice.Create(Info);
+  Reader := TFlashIdReader.Create(Db);
+  try
+    FRes := Reader.Read(Dev);
+    Check(FRes.Attempted and (not FRes.Supported) and
+      (Pos('USB-контроллер', FRes.Message) > 0) and
+      (Pos('SATA Flash ID', FRes.Message) = 0),
+      'USB flash uses concise Flash ID message: ' + FRes.Message);
+  finally
+    Reader.Free;
+    Dev.Free;
+    Db.Free;
   end;
 end;
 
@@ -663,9 +961,12 @@ begin
   TestAtaSmart;
   TestNvmeHealth;
   TestAtaIdentify;
+  TestSmartHelp;
   TestBenchmarkFile;
+  TestH2Test;
   TestReport;
   TestUnsupportedSata;
+  TestUsbMessages;
   TestS17Protocol;
   TestDiagLayout;
   TestSandforceUnlock;

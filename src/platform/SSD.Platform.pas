@@ -33,6 +33,7 @@ type
     function ReadNvmeHealth: TNvmeHealth;
     function ReadNvmeHmb: THmbInfo;
     function ReadTrimInfo: TTrimInfo;
+    function ReadUsbPassport: TUsbPassport;
 
     { Low-level pass-through primitives. All return False and fill AError on failure. }
     function AtaPassThrough(const ATaskfile: TAtaTaskfile; const ADataOut: TBytes;
@@ -55,11 +56,107 @@ type
 
 function MakeAtaTaskfile(ACommand, AFeatures, ACount, ALbaLow, ALbaMid, ALbaHigh, ADevice: Byte): TAtaTaskfile;
 function AccessErrorMessage(AErrorCode: Cardinal): string;
+function UsbSpeedDisplay(ASpeedCode: Integer): string;
+function ParseUsbInstanceVidPid(const AInstanceId: string; out AVid, APid: Word): Boolean;
+function ParseScsiInquiry(const AData: TBytes; out AVendor, AProduct, ARevision: string;
+  out AVersion, ADeviceType: Byte): Boolean;
+function ParseScsiVpdSupported(const AData: TBytes): string;
+function ParseScsiVpdSerial(const AData: TBytes): string;
+function ParseScsiVpdIdentifiers(const AData: TBytes): string;
 
 implementation
 
 uses
-  System.IOUtils, System.StrUtils, SSD.Smart, SSD.Utils;
+  System.IOUtils, System.StrUtils, SSD.Smart, SSD.Utils, SSD.UsbDb, SSD.I18n;
+
+type
+  TSPDeviceInterfaceData = record
+    cbSize: DWORD;
+    InterfaceClassGuid: TGUID;
+    Flags: DWORD;
+    Reserved: NativeUInt;
+  end;
+  PSPDeviceInterfaceData = ^TSPDeviceInterfaceData;
+
+  TSPDeviceInfoData = record
+    cbSize: DWORD;
+    ClassGuid: TGUID;
+    DevInst: DWORD;
+    Reserved: NativeUInt;
+  end;
+  PSPDeviceInfoData = ^TSPDeviceInfoData;
+
+  TSPDeviceInterfaceDetailDataW = record
+    cbSize: DWORD;
+    DevicePath: array[0..0] of WideChar;
+  end;
+
+  TStorageDeviceNumberInfoW = record
+    DeviceType: DWORD;
+    DeviceNumber: DWORD;
+    PartitionNumber: DWORD;
+  end;
+
+const
+  DIGCF_PRESENT_ = $2;
+  DIGCF_DEVICEINTERFACE_ = $10;
+  IOCTL_STORAGE_GET_DEVICE_NUMBER_ = $002D1080;
+  IOCTL_USB_GET_NODE_CONNECTION_INFORMATION_EX_ = $00220448;
+  CM_DRP_DEVICEDESC_ = $01;
+  CM_DRP_FRIENDLYNAME_ = $0D;
+  CM_DRP_ADDRESS_ = $1D;
+  GUID_DEVINTERFACE_DISK_: TGUID = '{53f56307-b6bf-11d0-94f2-00a0c91efb8b}';
+  GUID_DEVINTERFACE_USB_HUB_: TGUID = '{f18a0e88-c30c-11d0-8815-00a0c906bed8}';
+
+function SetupDiGetClassDevsW(ClassGuid: PGUID; Enumerator: PWideChar;
+  hwndParent: HWND; Flags: DWORD): THandle; stdcall; external 'setupapi.dll'
+  name 'SetupDiGetClassDevsW';
+function SetupDiEnumDeviceInterfaces(DeviceInfoSet: THandle;
+  DeviceInfoData: PSPDeviceInfoData; InterfaceClassGuid: PGUID;
+  MemberIndex: DWORD; var DeviceInterfaceData: TSPDeviceInterfaceData): BOOL;
+  stdcall; external 'setupapi.dll' name 'SetupDiEnumDeviceInterfaces';
+function SetupDiGetDeviceInterfaceDetailW(DeviceInfoSet: THandle;
+  DeviceInterfaceData: PSPDeviceInterfaceData; DeviceInterfaceDetailData: Pointer;
+  DeviceInterfaceDetailDataSize: DWORD; var RequiredSize: DWORD;
+  DeviceInfoData: PSPDeviceInfoData): BOOL; stdcall; external 'setupapi.dll'
+  name 'SetupDiGetDeviceInterfaceDetailW';
+function SetupDiGetDeviceInstanceIdW(DeviceInfoSet: THandle;
+  DeviceInfoData: PSPDeviceInfoData; DeviceInstanceId: PWideChar;
+  DeviceInstanceIdSize: DWORD; RequiredSize: PDWORD): BOOL; stdcall;
+  external 'setupapi.dll' name 'SetupDiGetDeviceInstanceIdW';
+function SetupDiDestroyDeviceInfoList(DeviceInfoSet: THandle): BOOL; stdcall;
+  external 'setupapi.dll' name 'SetupDiDestroyDeviceInfoList';
+
+function CM_Get_Parent(var pdnDevInst: DWORD; dnDevInst: DWORD;
+  ulFlags: ULONG): ULONG; stdcall; external 'cfgmgr32.dll' name 'CM_Get_Parent';
+function CM_Get_Device_ID_Size(var pulLen: ULONG; dnDevInst: DWORD;
+  ulFlags: ULONG): ULONG; stdcall; external 'cfgmgr32.dll' name 'CM_Get_Device_ID_Size';
+function CM_Get_Device_IDW(dnDevInst: DWORD; Buffer: PWideChar; BufferLen: ULONG;
+  ulFlags: ULONG): ULONG; stdcall; external 'cfgmgr32.dll' name 'CM_Get_Device_IDW';
+function CM_Locate_DevNodeW(var pdnDevInst: DWORD; pDeviceID: PWideChar;
+  ulFlags: ULONG): ULONG; stdcall; external 'cfgmgr32.dll' name 'CM_Locate_DevNodeW';
+function CM_Get_DevNode_Registry_PropertyW(dnDevInst: DWORD; ulProperty: ULONG;
+  pulRegDataType: PULONG; Buffer: Pointer; pulLength: PULONG; ulFlags: ULONG): ULONG;
+  stdcall; external 'cfgmgr32.dll' name 'CM_Get_DevNode_Registry_PropertyW';
+
+function LooksLikeCardReader(const AText: string): Boolean;
+const
+  Markers: array[0..20] of string = (
+    'card reader', 'cardreader', 'sd reader', 'sd card', 'sd/mmc', 'mmc/sd',
+    'microsd', 'micro sd', 'sdhc', 'sdxc', 'cf reader', 'cf card',
+    'compactflash', 'memory stick', 'ms reader', 'multi-card', 'multi card',
+    'all-in-one', 'massstorageclass', 'mass storage class', 'generic mass'
+  );
+var
+  S: string;
+  I: Integer;
+begin
+  Result := False;
+  S := LowerCase(AText);
+  for I := Low(Markers) to High(Markers) do
+    if Pos(Markers[I], S) > 0 then
+      Exit(True);
+end;
 
 function MakeAtaTaskfile(ACommand, AFeatures, ACount, ALbaLow, ALbaMid, ALbaHigh, ADevice: Byte): TAtaTaskfile;
 begin
@@ -81,9 +178,172 @@ end;
 function AccessErrorMessage(AErrorCode: Cardinal): string;
 begin
   if AErrorCode = ERROR_ACCESS_DENIED then
-    Result := 'Отказано в доступе. Запустите программу от имени администратора (код 5).'
+    Result := Localize(
+      'Отказано в доступе. Запустите программу от имени администратора (код 5).',
+      'Access denied. Run the application as administrator (code 5).')
   else
-    Result := Format('%s (код %d)', [SysErrorMessage(AErrorCode), AErrorCode]);
+    Result := Format(Localize('%s (код %d)', '%s (code %d)'), [SysErrorText(AErrorCode), AErrorCode]);
+end;
+
+function UsbSpeedDisplay(ASpeedCode: Integer): string;
+begin
+  case ASpeedCode of
+    0: Result := Localize('USB 1.x Low-Speed — 1,5 Мбит/с', 'USB 1.x Low-Speed — 1.5 Mbit/s');
+    1: Result := Localize('USB 1.1 Full-Speed — 12 Мбит/с', 'USB 1.1 Full-Speed — 12 Mbit/s');
+    2: Result := Localize('USB 2.0 High-Speed — 480 Мбит/с', 'USB 2.0 High-Speed — 480 Mbit/s');
+    3: Result := Localize('USB 3.x SuperSpeed — 5 Гбит/с', 'USB 3.x SuperSpeed — 5 Gbit/s');
+    4: Result := Localize('USB 3.1 SuperSpeed+ — 10 Гбит/с', 'USB 3.1 SuperSpeed+ — 10 Gbit/s');
+    5: Result := Localize('USB 3.2 Gen2x2 — 20 Гбит/с', 'USB 3.2 Gen2x2 — 20 Gbit/s');
+  else
+    Result := Format(Localize('неизвестная скорость USB (код %d)',
+      'unknown USB speed (code %d)'), [ASpeedCode]);
+  end;
+end;
+
+function ParseUsbInstanceVidPid(const AInstanceId: string; out AVid, APid: Word): Boolean;
+var
+  S: string;
+  PV, PD, V, D: Integer;
+begin
+  Result := False;
+  AVid := 0;
+  APid := 0;
+  S := UpperCase(Trim(AInstanceId));
+  if Copy(S, 1, 4) <> 'USB\' then
+    Exit;
+  PV := Pos('VID_', S);
+  PD := Pos('PID_', S);
+  if (PV = 0) or (PD = 0) or (PV + 7 > Length(S)) or (PD + 7 > Length(S)) then
+    Exit;
+  if not TryStrToInt('$' + Copy(S, PV + 4, 4), V) then
+    Exit;
+  if not TryStrToInt('$' + Copy(S, PD + 4, 4), D) then
+    Exit;
+  if (V < 0) or (V > $FFFF) or (D < 0) or (D > $FFFF) then
+    Exit;
+  AVid := Word(V);
+  APid := Word(D);
+  Result := True;
+end;
+
+function AsciiFromBytes(const AData: TBytes; AOffset, ACount: Integer): string;
+var
+  S: AnsiString;
+begin
+  Result := '';
+  if (AOffset < 0) or (ACount <= 0) or (AOffset >= Length(AData)) then
+    Exit;
+  if AOffset + ACount > Length(AData) then
+    ACount := Length(AData) - AOffset;
+  SetString(S, PAnsiChar(@AData[AOffset]), ACount);
+  Result := StringReplace(string(S), #0, '', [rfReplaceAll]);
+  Result := Trim(Result);
+end;
+
+function ParseScsiInquiry(const AData: TBytes; out AVendor, AProduct, ARevision: string;
+  out AVersion, ADeviceType: Byte): Boolean;
+begin
+  AVendor := '';
+  AProduct := '';
+  ARevision := '';
+  AVersion := 0;
+  ADeviceType := 0;
+  Result := False;
+  if Length(AData) < 36 then
+    Exit;
+  ADeviceType := AData[0] and $1F;
+  AVersion := AData[2];
+  AVendor := AsciiFromBytes(AData, 8, 8);
+  AProduct := AsciiFromBytes(AData, 16, 16);
+  ARevision := AsciiFromBytes(AData, 32, 4);
+  Result := (AVendor <> '') or (AProduct <> '') or (ARevision <> '');
+end;
+
+function ScsiVpdPageValid(const AData: TBytes; APage: Byte): Boolean;
+begin
+  Result := (Length(AData) >= 4) and (AData[1] = APage) and
+    (Integer(AData[3]) + 4 <= Length(AData));
+end;
+
+function ParseScsiVpdSupported(const AData: TBytes): string;
+var
+  I, Len: Integer;
+begin
+  Result := '';
+  if not ScsiVpdPageValid(AData, $00) then
+    Exit;
+  Len := AData[3];
+  for I := 0 to Len - 1 do
+  begin
+    if Result <> '' then
+      Result := Result + ' ';
+    Result := Result + IntToHex(AData[4 + I], 2);
+  end;
+end;
+
+function ParseScsiVpdSerial(const AData: TBytes): string;
+begin
+  Result := '';
+  if not ScsiVpdPageValid(AData, $80) then
+    Exit;
+  Result := AsciiFromBytes(AData, 4, AData[3]);
+end;
+
+function ParseScsiVpdIdentifiers(const AData: TBytes): string;
+var
+  PosIdx, EndPos, Len, CodeSet, IdType, I: Integer;
+  Value, LabelName: string;
+begin
+  Result := '';
+  if not ScsiVpdPageValid(AData, $83) then
+    Exit;
+  EndPos := 4 + AData[3];
+  PosIdx := 4;
+  while PosIdx + 4 <= EndPos do
+  begin
+    CodeSet := AData[PosIdx] and $0F;
+    IdType := AData[PosIdx + 1] and $0F;
+    Len := AData[PosIdx + 3];
+    Inc(PosIdx, 4);
+    if (Len <= 0) or (PosIdx + Len > EndPos) then
+      Break;
+
+    if (CodeSet = 2) or (CodeSet = 3) then
+      Value := AsciiFromBytes(AData, PosIdx, Len)
+    else
+    begin
+      Value := '';
+      for I := 0 to Len - 1 do
+      begin
+        if Value <> '' then
+          Value := Value + ' ';
+        Value := Value + IntToHex(AData[PosIdx + I], 2);
+      end;
+    end;
+
+    case IdType of
+      1: LabelName := 'T10 Vendor ID';
+      2: LabelName := 'EUI-64';
+      3: LabelName := 'NAA';
+      4: LabelName := 'Relative target port';
+      8: LabelName := 'SCSI name';
+    else
+      LabelName := Localize('тип ', 'type ') + IntToStr(IdType);
+    end;
+
+    if Value <> '' then
+    begin
+      if Result <> '' then
+        Result := Result + '; ';
+      Result := Result + '[' + LabelName + '] ' + Value;
+    end;
+    Inc(PosIdx, Len);
+    if Length(Result) >= 220 then
+    begin
+      Result := Copy(Result, 1, 217) + '...';
+      Break;
+    end;
+  end;
 end;
 
 function AlignUp(AValue, AAlign: NativeUInt): NativeUInt; inline;
@@ -170,7 +430,7 @@ begin
   end;
   if AWantWrite and not FHasWriteAccess then
   begin
-    AError := 'Отказано в доступе. Запустите программу от имени администратора (код 5).';
+    AError := AccessErrorMessage(ERROR_ACCESS_DENIED);
     Exit(INVALID_HANDLE_VALUE);
   end;
   Result := FHandle;
@@ -209,6 +469,8 @@ var
   BytesPerSector: Cardinal;
   SeekBuf: TBytes;
   SeekKnown, SeekPenalty: Boolean;
+  RemovableMedia: Boolean;
+  DeviceType: Byte;
 begin
   SetLength(Result, 0);
   for I := 0 to 31 do
@@ -223,7 +485,14 @@ begin
     Info.Bus := dbUnknown;
     Info.BusName := BusNames[dbUnknown];
     Info.IsSsd := False;
+    Info.IsFlash := False;
+    Info.IsMemoryCard := False;
     Info.IsNvme := False;
+    RemovableMedia := False;
+    DeviceType := 0;
+    Model := '';
+    Vendor := '';
+    Product := '';
     try
       // 1. Storage device descriptor (model, serial, bus type)
       SetLength(Buf, 1024);
@@ -235,6 +504,8 @@ begin
       begin
         Desc := PByte(Buf);
         DescSize := Length(Buf);
+        DeviceType := Desc[8];
+        RemovableMedia := Desc[10] <> 0;
         BusVal := ReadUInt32At(Desc, 28);
         Info.Bus := BusFromOrdinal(BusVal);
         Info.BusName := BusNames[Info.Bus];
@@ -288,15 +559,48 @@ begin
       Info.IsNvme := Info.Bus = dbNvme;
       if Info.IsNvme then
         Info.IsSsd := True;
-      if Info.IsSsd then
+
+      // Классификация: SSD / Flash / SD card / HDD.
+      if Info.Bus in [dbSd, dbMmc] then
+      begin
+        Info.IsMemoryCard := True;
+        Info.IsSsd := False;
+        Info.MediaType := 'SD card';
+      end
+      else if Info.Bus = dbUsb then
+      begin
+        if SeekKnown and SeekPenalty then
+        begin
+          Info.IsSsd := False;
+          Info.MediaType := 'HDD';
+        end
+        else if LooksLikeCardReader(Info.Model + ' ' + Vendor + ' ' + Product) then
+        begin
+          Info.IsMemoryCard := True;
+          Info.IsSsd := False;
+          Info.MediaType := 'SD card';
+        end
+        else if RemovableMedia or (not SeekKnown) then
+        begin
+          Info.IsFlash := True;
+          Info.IsSsd := False;
+          Info.MediaType := 'Flash';
+        end
+        else
+          Info.MediaType := 'SSD';
+      end
+      else if Info.IsSsd then
         Info.MediaType := 'SSD'
       else if SeekKnown then
         Info.MediaType := 'HDD'
       else
         Info.MediaType := '';
 
-      if (Info.SizeBytes > 0) or (Info.Model <> '') then
+      // Пустые кардридеры/приводы без носителя и CD-ROM не показываем.
+      if (Info.SizeBytes > 0) and (DeviceType <> 2) then
       begin
+        if Info.Model = '' then
+          Info.Model := Localize('Накопитель ', 'Drive ') + IntToStr(I);
         SetLength(Result, Length(Result) + 1);
         Result[High(Result)] := Info;
       end;
@@ -394,13 +698,15 @@ begin
       if H = INVALID_HANDLE_VALUE then
         Result.ErrorMessage := Err
       else
-        Result.ErrorMessage := 'NVMe Identify недоступен: ' + AccessErrorMessage(GetLastError);
+        Result.ErrorMessage := Localize('NVMe Identify недоступен: ', 'NVMe Identify unavailable: ') +
+          AccessErrorMessage(GetLastError);
       Exit;
     end;
   end;
   if Length(Data) < 512 then
   begin
-    Result.ErrorMessage := 'NVMe Identify: неожиданный размер ответа';
+    Result.ErrorMessage := Localize('NVMe Identify: неожиданный размер ответа',
+      'NVMe Identify: unexpected response size');
     Exit;
   end;
   Result.Available := True;
@@ -442,9 +748,10 @@ begin
     if H = INVALID_HANDLE_VALUE then
       Result.ErrorMessage := Err
     else
-      Result.ErrorMessage := 'NVMe SMART/Health log недоступен: ' + AccessErrorMessage(GetLastError);
+      Result.ErrorMessage := Localize('NVMe SMART/Health log недоступен: ',
+        'NVMe SMART/Health log unavailable: ') + AccessErrorMessage(GetLastError);
     Result.Overall := hlUnknown;
-    Result.Summary := 'Нет данных';
+    Result.Summary := Localize('Нет данных', 'No data');
     Exit;
   end;
   Result := ParseNvmeHealthLog(Data);
@@ -497,14 +804,16 @@ begin
       Result.Note := Format('HMB Feature (0x0D): 0x%.8X', [Fixed]);
     end
     else
-      Result.Note := 'Get Features (HMB) недоступен драйвером';
+      Result.Note := Localize('Get Features (HMB) недоступен драйвером',
+        'Get Features (HMB) is not supported by the driver');
   end
   else
     Result.Note := Err;
   if Result.Enabled then
-    Result.Note := Result.Note + '; HMB включён'
+    Result.Note := Result.Note + Localize('; HMB включён', '; HMB enabled')
   else
-    Result.Note := Result.Note + '; HMB выключен или статус неизвестен';
+    Result.Note := Result.Note + Localize('; HMB выключен или статус неизвестен',
+      '; HMB disabled or status unknown');
 end;
 
 function TStorageDevice.ReadTrimInfo: TTrimInfo;
@@ -536,7 +845,8 @@ begin
       Result.TrimEnabled := Result.Supported;
       Result.DeterministicTrim := False;
       Result.Note := Format('NVMe Dataset Management (Deallocate): %s; ONCS=0x%.4X',
-        [IfThen(Result.Supported, 'поддерживается', 'не поддерживается'), NvId.Oncs]);
+        [IfThen(Result.Supported, Localize('поддерживается', 'supported'),
+          Localize('не поддерживается', 'not supported')), NvId.Oncs]);
       Exit;
     end;
   end
@@ -556,14 +866,17 @@ begin
   if Result.Available then
   begin
     if Result.Supported then
-      Result.Note := 'TRIM / Deallocate поддерживается'
+      Result.Note := Localize('TRIM / Deallocate поддерживается', 'TRIM / Deallocate supported')
     else
-      Result.Note := 'TRIM не поддерживается или отключён';
+      Result.Note := Localize('TRIM не поддерживается или отключён', 'TRIM is not supported or disabled');
     if Result.DeterministicTrim then
-      Result.Note := Result.Note + '; детерминированное чтение после TRIM';
+      Result.Note := Result.Note + Localize('; детерминированное чтение после TRIM',
+        '; deterministic read after TRIM');
   end
   else
-    Result.Note := 'Не удалось получить информацию о TRIM (нужны права администратора?)';
+    Result.Note := Localize(
+      'Не удалось получить информацию о TRIM (команда не поддерживается или недостаточно прав администратора)',
+      'Failed to get TRIM information (command not supported or administrator rights required)');
 end;
 
 procedure FillAtaTaskfile(P: PAtaPassThroughEx; const ATaskfile: TAtaTaskfile);
@@ -615,7 +928,7 @@ begin
   Base := VirtualAlloc(nil, Total, MEM_COMMIT or MEM_RESERVE, PAGE_READWRITE);
   if Base = nil then
   begin
-    AError := 'не удалось выделить буфер';
+    AError := Localize('не удалось выделить буфер', 'failed to allocate a buffer');
     Exit;
   end;
   try
@@ -648,7 +961,8 @@ begin
     ErrReg := P^.CurrentTaskFile[0];
     if (Status and $09) <> 0 then
     begin
-      AError := Format('ошибка выполнения (status=0x%.2X, error=0x%.2X)', [Status, ErrReg]);
+      AError := Format(Localize('ошибка выполнения (status=0x%.2X, error=0x%.2X)',
+        'execution error (status=0x%.2X, error=0x%.2X)'), [Status, ErrReg]);
       Exit;
     end;
     // For DATA_OUT requests Windows may report only the ATA_PASS_THROUGH_EX
@@ -656,7 +970,8 @@ begin
     // require full length only for data-in transfers.
     if (ADataInLen > 0) and (Length(ADataOut) = 0) and (Returned < Cardinal(ADataInLen)) then
     begin
-      AError := Format('неполный ответ (%d из %d байт)', [Returned, ADataInLen]);
+      AError := Format(Localize('неполный ответ (%d из %d байт)', 'incomplete response (%d of %d bytes)'),
+        [Returned, ADataInLen]);
       Exit;
     end;
     if ADataInLen > 0 then
@@ -695,7 +1010,7 @@ begin
   Base := VirtualAlloc(nil, Total, MEM_COMMIT or MEM_RESERVE, PAGE_READWRITE);
   if Base = nil then
   begin
-    AError := 'не удалось выделить выровненный буфер';
+    AError := Localize('не удалось выделить выровненный буфер', 'failed to allocate an aligned buffer');
     Exit;
   end;
   try
@@ -839,7 +1154,8 @@ begin
   Base := VirtualAlloc(nil, Total, MEM_COMMIT or MEM_RESERVE, PAGE_READWRITE);
   if Base = nil then
   begin
-    AError := 'SCSI ATA PASS-THROUGH: не удалось выделить выровненный буфер';
+    AError := Localize('SCSI ATA PASS-THROUGH: не удалось выделить выровненный буфер',
+      'SCSI ATA PASS-THROUGH: failed to allocate an aligned buffer');
     Exit;
   end;
   try
@@ -1217,7 +1533,8 @@ begin
   if RetStatus <> 0 then
   begin
     ErrCode := ReadUInt32At(P, 20);
-    AError := Format('NVMe vendor cmd 0x%.2X отклонена: ReturnStatus=%d, ErrorCode=0x%x',
+    AError := Format(Localize('NVMe vendor cmd 0x%.2X отклонена: ReturnStatus=%d, ErrorCode=0x%x',
+      'NVMe vendor cmd 0x%.2X rejected: ReturnStatus=%d, ErrorCode=0x%x'),
       [AOpcode, RetStatus, ErrCode]);
     Exit;
   end;
@@ -1245,7 +1562,7 @@ begin
       Data := ScsiData
     else
     begin
-      if Pos('Отказано в доступе', Err) > 0 then
+      if (Pos('Отказано в доступе', Err) > 0) or (Pos('Access denied', Err) > 0) then
         Result.ErrorMessage := Err
       else
         Result.ErrorMessage := Err + ' / SCSI fallback: ' + ScsiErr;
@@ -1254,7 +1571,7 @@ begin
   end;
   if Length(Data) < 512 then
   begin
-    Result.ErrorMessage := 'ATA IDENTIFY: пустой ответ';
+    Result.ErrorMessage := Localize('ATA IDENTIFY: пустой ответ', 'ATA IDENTIFY: empty response');
     Exit;
   end;
   SaveDiagDump('ata_identify.bin', Data);
@@ -1276,12 +1593,12 @@ begin
       Data := ScsiData
     else
     begin
-      if Pos('Отказано в доступе', Err) > 0 then
+      if (Pos('Отказано в доступе', Err) > 0) or (Pos('Access denied', Err) > 0) then
         Result.ErrorMessage := Err
       else
         Result.ErrorMessage := Err + ' / SCSI fallback: ' + ScsiErr;
       Result.Overall := hlUnknown;
-      Result.Summary := 'SMART недоступен';
+      Result.Summary := Localize('SMART недоступен', 'SMART unavailable');
       Exit;
     end;
   end;
@@ -1309,6 +1626,398 @@ begin
   ApplyAtaSmartQuirks(Result, FInfo.Model);
 end;
 
+function FindDiskInstanceId(ADiskNumber: Integer; out AInstanceId: string): Boolean;
+var
+  HDevInfo: THandle;
+  IfData: TSPDeviceInterfaceData;
+  DevInfo: TSPDeviceInfoData;
+  ReqSize, Size, Returned, IdReq, Idx: DWORD;
+  Detail: Pointer;
+  Path: string;
+  H: THandle;
+  SDN: TStorageDeviceNumberInfoW;
+  IdBuf: array[0..1023] of WideChar;
+begin
+  Result := False;
+  AInstanceId := '';
+  HDevInfo := SetupDiGetClassDevsW(@GUID_DEVINTERFACE_DISK_, nil, 0,
+    DIGCF_PRESENT_ or DIGCF_DEVICEINTERFACE_);
+  if (HDevInfo = INVALID_HANDLE_VALUE) or (HDevInfo = 0) then
+    Exit;
+  try
+    Idx := 0;
+    while True do
+    begin
+      FillChar(IfData, SizeOf(IfData), 0);
+      IfData.cbSize := SizeOf(TSPDeviceInterfaceData);
+      if not SetupDiEnumDeviceInterfaces(HDevInfo, nil, @GUID_DEVINTERFACE_DISK_,
+        Idx, IfData) then
+        Break;
+      Inc(Idx);
+
+      ReqSize := 0;
+      FillChar(DevInfo, SizeOf(DevInfo), 0);
+      DevInfo.cbSize := SizeOf(TSPDeviceInfoData);
+      SetupDiGetDeviceInterfaceDetailW(HDevInfo, @IfData, nil, 0, ReqSize, @DevInfo);
+      if ReqSize = 0 then
+        Continue;
+
+      Detail := GetMemory(ReqSize);
+      try
+        FillChar(Detail^, ReqSize, 0);
+        PDWORD(Detail)^ := SizeOf(TSPDeviceInterfaceDetailDataW);
+        Size := ReqSize;
+        ReqSize := 0;
+        if not SetupDiGetDeviceInterfaceDetailW(HDevInfo, @IfData, Detail, Size,
+          ReqSize, @DevInfo) then
+          Continue;
+        Path := PWideChar(PByte(Detail) + SizeOf(DWORD));
+
+        H := CreateFile(PChar(Path), 0, FILE_SHARE_READ or FILE_SHARE_WRITE, nil,
+          OPEN_EXISTING, 0, 0);
+        if H = INVALID_HANDLE_VALUE then
+          Continue;
+        try
+          Returned := 0;
+          FillChar(SDN, SizeOf(SDN), 0);
+          if not DeviceIoControl(H, IOCTL_STORAGE_GET_DEVICE_NUMBER_, nil, 0,
+            @SDN, SizeOf(SDN), Returned, nil) then
+            Continue;
+          if (Returned >= SizeOf(SDN)) and (Integer(SDN.DeviceNumber) = ADiskNumber) then
+          begin
+            IdReq := 0;
+            if SetupDiGetDeviceInstanceIdW(HDevInfo, @DevInfo, @IdBuf[0],
+              Length(IdBuf), @IdReq) then
+            begin
+              AInstanceId := PWideChar(@IdBuf[0]);
+              Result := True;
+              Exit;
+            end;
+          end;
+        finally
+          CloseHandle(H);
+        end;
+      finally
+        FreeMemory(Detail);
+      end;
+    end;
+  finally
+    SetupDiDestroyDeviceInfoList(HDevInfo);
+  end;
+end;
+
+function FindInterfaceForInstance(const AClassGuid: TGUID;
+  const AInstanceId: string): string;
+var
+  G: TGUID;
+  HDevInfo: THandle;
+  IfData: TSPDeviceInterfaceData;
+  DevInfo: TSPDeviceInfoData;
+  ReqSize, Size, IdReq, Idx: DWORD;
+  Detail: Pointer;
+  IdBuf: array[0..1023] of WideChar;
+begin
+  Result := '';
+  G := AClassGuid;
+  HDevInfo := SetupDiGetClassDevsW(@G, nil, 0,
+    DIGCF_PRESENT_ or DIGCF_DEVICEINTERFACE_);
+  if (HDevInfo = INVALID_HANDLE_VALUE) or (HDevInfo = 0) then
+    Exit;
+  try
+    Idx := 0;
+    while True do
+    begin
+      FillChar(IfData, SizeOf(IfData), 0);
+      IfData.cbSize := SizeOf(TSPDeviceInterfaceData);
+      if not SetupDiEnumDeviceInterfaces(HDevInfo, nil, @G, Idx, IfData) then
+        Break;
+      Inc(Idx);
+
+      ReqSize := 0;
+      FillChar(DevInfo, SizeOf(DevInfo), 0);
+      DevInfo.cbSize := SizeOf(TSPDeviceInfoData);
+      SetupDiGetDeviceInterfaceDetailW(HDevInfo, @IfData, nil, 0, ReqSize, @DevInfo);
+      if ReqSize = 0 then
+        Continue;
+
+      Detail := GetMemory(ReqSize);
+      try
+        FillChar(Detail^, ReqSize, 0);
+        PDWORD(Detail)^ := SizeOf(TSPDeviceInterfaceDetailDataW);
+        Size := ReqSize;
+        ReqSize := 0;
+        if not SetupDiGetDeviceInterfaceDetailW(HDevInfo, @IfData, Detail, Size,
+          ReqSize, @DevInfo) then
+          Continue;
+        IdReq := 0;
+        FillChar(IdBuf, SizeOf(IdBuf), 0);
+        if not SetupDiGetDeviceInstanceIdW(HDevInfo, @DevInfo, @IdBuf[0],
+          Length(IdBuf), @IdReq) then
+          Continue;
+        if SameText(PWideChar(@IdBuf[0]), AInstanceId) then
+        begin
+          Result := PWideChar(PByte(Detail) + SizeOf(DWORD));
+          Exit;
+        end;
+      finally
+        FreeMemory(Detail);
+      end;
+    end;
+  finally
+    SetupDiDestroyDeviceInfoList(HDevInfo);
+  end;
+end;
+
+function GetDevNodeId(ADevInst: DWORD): string;
+var
+  Len: ULONG;
+  Buf: TArray<WideChar>;
+begin
+  Result := '';
+  Len := 0;
+  if CM_Get_Device_ID_Size(Len, ADevInst, 0) <> 0 then
+    Exit;
+  SetLength(Buf, Len + 2);
+  FillChar(Buf[0], Length(Buf) * SizeOf(WideChar), 0);
+  if CM_Get_Device_IDW(ADevInst, @Buf[0], Length(Buf), 0) = 0 then
+    Result := PWideChar(@Buf[0]);
+end;
+
+function GetDevNodeStringProperty(ADevInst: DWORD; AProp: ULONG): string;
+var
+  Buf: array[0..511] of WideChar;
+  Len, RegType: ULONG;
+begin
+  Result := '';
+  FillChar(Buf, SizeOf(Buf), 0);
+  Len := SizeOf(Buf);
+  RegType := 0;
+  if CM_Get_DevNode_Registry_PropertyW(ADevInst, AProp, @RegType, @Buf[0],
+    @Len, 0) = 0 then
+    Result := Trim(PWideChar(@Buf[0]));
+end;
+
+function GetDevNodeAddress(ADevInst: DWORD; out AAddr: DWORD): Boolean;
+var
+  Data: DWORD;
+  Len, RegType: ULONG;
+begin
+  Result := False;
+  AAddr := 0;
+  Data := 0;
+  Len := SizeOf(Data);
+  RegType := 0;
+  if CM_Get_DevNode_Registry_PropertyW(ADevInst, CM_DRP_ADDRESS_, @RegType,
+    @Data, @Len, 0) = 0 then
+  begin
+    AAddr := Data;
+    Result := True;
+  end;
+end;
+
+function QueryUsbSpeedCode(const AHubInstanceId: string; APort: Integer;
+  out ASpeedCode: Integer; out AError: string): Boolean;
+var
+  HubPath: string;
+  H: THandle;
+  Buf: array[0..4095] of Byte;
+  Returned: DWORD;
+begin
+  Result := False;
+  ASpeedCode := -1;
+  AError := '';
+  HubPath := FindInterfaceForInstance(GUID_DEVINTERFACE_USB_HUB_, AHubInstanceId);
+  if HubPath = '' then
+  begin
+    AError := Localize('не найден интерфейс USB-хаба', 'USB hub interface not found');
+    Exit;
+  end;
+  H := CreateFile(PChar(HubPath), 0, FILE_SHARE_READ or FILE_SHARE_WRITE, nil,
+    OPEN_EXISTING, 0, 0);
+  if H = INVALID_HANDLE_VALUE then
+  begin
+    AError := AccessErrorMessage(GetLastError);
+    Exit;
+  end;
+  try
+    FillChar(Buf, SizeOf(Buf), 0);
+    PCardinal(@Buf[0])^ := Cardinal(APort);
+    Returned := 0;
+    if not DeviceIoControl(H, IOCTL_USB_GET_NODE_CONNECTION_INFORMATION_EX_,
+      @Buf[0], SizeOf(Buf), @Buf[0], SizeOf(Buf), Returned, nil) then
+    begin
+      AError := AccessErrorMessage(GetLastError);
+      Exit;
+    end;
+    if Returned < 24 then
+    begin
+      AError := Localize('слишком короткий ответ USB-хаба', 'USB hub response is too short');
+      Exit;
+    end;
+    ASpeedCode := Buf[23];
+    Result := True;
+  finally
+    CloseHandle(H);
+  end;
+end;
+
+function ReadStorageRawInquiry(const ADevicePath: string; out AData: TBytes): Boolean;
+var
+  H: THandle;
+  Buf: array[0..2047] of Byte;
+  Returned, Size, RawLen: DWORD;
+begin
+  Result := False;
+  SetLength(AData, 0);
+  H := CreateFile(PChar(ADevicePath), 0, FILE_SHARE_READ or FILE_SHARE_WRITE, nil,
+    OPEN_EXISTING, 0, 0);
+  if H = INVALID_HANDLE_VALUE then
+    Exit;
+  try
+    FillChar(Buf, SizeOf(Buf), 0);
+    PCardinal(@Buf[0])^ := StorageDeviceProperty;
+    PCardinal(@Buf[4])^ := 0;
+    Returned := 0;
+    if not DeviceIoControl(H, IOCTL_STORAGE_QUERY_PROPERTY, @Buf[0], 16,
+      @Buf[0], SizeOf(Buf), Returned, nil) then
+      Exit;
+    if Returned < 36 then
+      Exit;
+    Size := PCardinal(@Buf[4])^;
+    RawLen := PCardinal(@Buf[32])^;
+    if (Size < 36) or (RawLen < 36) or (36 + RawLen > Returned) then
+      Exit;
+    SetLength(AData, RawLen);
+    CopyMemory(@AData[0], @Buf[36], RawLen);
+    Result := True;
+  finally
+    CloseHandle(H);
+  end;
+end;
+
+function TryScsiInquiry(ADev: TStorageDevice; AEvpd: Boolean; APage: Byte;
+  AAlloc: Word; out AData: TBytes; out AError: string): Boolean;
+var
+  Cdb: TBytes;
+begin
+  SetLength(Cdb, 6);
+  Cdb[0] := $12; // SCSI INQUIRY
+  if AEvpd then
+    Cdb[1] := 1;
+  Cdb[2] := APage;
+  Cdb[3] := 0;
+  if AAlloc > 255 then
+    Cdb[4] := 255
+  else
+    Cdb[4] := Byte(AAlloc);
+  Cdb[5] := 0;
+  Result := ADev.ScsiPassThrough(Cdb, nil, AAlloc, AData, AError);
+end;
+
+function TStorageDevice.ReadUsbPassport: TUsbPassport;
+var
+  InstanceId, CurId, HubId, Err: string;
+  CurInst, ParentInst, UsbInst, HubInst, Addr: DWORD;
+  Vid, Pid: Word;
+  SpeedCode: Integer;
+  Data: TBytes;
+  DevType: Byte;
+  Guess: TUsbControllerGuess;
+begin
+  Result := Default(TUsbPassport);
+  Result.IsUsb := FInfo.Bus = dbUsb;
+  if not Result.IsUsb then
+    Exit;
+  Result.Available := True;
+
+  if FindDiskInstanceId(FInfo.Index, InstanceId) then
+  begin
+    CurInst := 0;
+    if CM_Locate_DevNodeW(CurInst, PWideChar(InstanceId), 0) = 0 then
+    begin
+      UsbInst := 0;
+      while CM_Get_Parent(ParentInst, CurInst, 0) = 0 do
+      begin
+        CurInst := ParentInst;
+        CurId := GetDevNodeId(CurInst);
+        // У составного устройства (&MI_) порт и скорость находятся у его
+        // родительского USB-устройства без интерфейса.
+        if ParseUsbInstanceVidPid(CurId, Vid, Pid) and
+          (Pos('&MI_', UpperCase(CurId)) = 0) then
+        begin
+          Result.HasVidPid := True;
+          Result.Vid := Vid;
+          Result.Pid := Pid;
+          Guess := GuessUsbController(Vid, Pid, FInfo.Model);
+          Result.VendorName := Guess.VendorName;
+          Result.ControllerHint := Guess.ControllerHint;
+          UsbInst := CurInst;
+          Break;
+        end;
+      end;
+
+      if UsbInst <> 0 then
+      begin
+        Result.DeviceName := GetDevNodeStringProperty(UsbInst, CM_DRP_FRIENDLYNAME_);
+        if Result.DeviceName = '' then
+          Result.DeviceName := GetDevNodeStringProperty(UsbInst, CM_DRP_DEVICEDESC_);
+        if GetDevNodeAddress(UsbInst, Addr) and
+          (CM_Get_Parent(HubInst, UsbInst, 0) = 0) then
+        begin
+          HubId := GetDevNodeId(HubInst);
+          if (HubId <> '') and QueryUsbSpeedCode(HubId, Integer(Addr), SpeedCode, Err) then
+          begin
+            Result.SpeedCode := SpeedCode;
+            Result.SpeedText := UsbSpeedDisplay(SpeedCode);
+          end;
+        end;
+      end;
+    end;
+  end;
+
+  // SCSI INQUIRY и VPD доступны только при открытии PhysicalDrive с правами
+  // администратора; без них строки просто останутся с ошибкой доступа.
+  if TryScsiInquiry(Self, False, 0, 36, Data, Err) then
+  begin
+    if ParseScsiInquiry(Data, Result.ScsiVendor, Result.ScsiProduct,
+      Result.ScsiRevision, Result.ScsiVersion, DevType) then
+      Result.ScsiInquiryOk := True
+    else
+      Result.ScsiError := Localize('некорректный ответ SCSI INQUIRY', 'invalid SCSI INQUIRY response');
+  end
+  else
+    Result.ScsiError := Err;
+
+  // Если SCSI pass-through недоступен (например, без прав администратора),
+  // стандартный INQUIRY обычно лежит в RawDeviceProperties дескриптора диска.
+  if not Result.ScsiInquiryOk then
+  begin
+    if ReadStorageRawInquiry(FInfo.DevicePath, Data) and
+      ParseScsiInquiry(Data, Result.ScsiVendor, Result.ScsiProduct,
+        Result.ScsiRevision, Result.ScsiVersion, DevType) then
+    begin
+      Result.ScsiInquiryOk := True;
+      Result.ScsiError := '';
+    end;
+  end;
+
+  if TryScsiInquiry(Self, True, $00, 255, Data, Err) then
+    Result.VpdSupportedPages := ParseScsiVpdSupported(Data)
+  else
+    Result.VpdError := Err;
+  if TryScsiInquiry(Self, True, $80, 255, Data, Err) then
+    Result.VpdSerial := ParseScsiVpdSerial(Data)
+  else if Result.VpdError = '' then
+    Result.VpdError := Err;
+  if TryScsiInquiry(Self, True, $83, 255, Data, Err) then
+    Result.VpdIdentifiers := ParseScsiVpdIdentifiers(Data)
+  else if Result.VpdError = '' then
+    Result.VpdError := Err;
+  if (Result.VpdSupportedPages <> '') or (Result.VpdSerial <> '') or
+    (Result.VpdIdentifiers <> '') then
+    Result.VpdError := '';
+end;
+
 function TStorageDevice.NvmeSecureErase(AKind: TSecureEraseKind; out AError: string): Boolean;
 var
   Data: TBytes;
@@ -1316,7 +2025,8 @@ var
 begin
   if not FInfo.IsNvme then
   begin
-    AError := 'Secure Erase (Format NVM) доступен только для NVMe накопителей';
+    AError := Localize('Secure Erase (Format NVM) доступен только для NVMe накопителей',
+      'Secure Erase (Format NVM) is available only for NVMe drives');
     Exit(False);
   end;
   if AKind = seCrypto then

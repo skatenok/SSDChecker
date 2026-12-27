@@ -27,7 +27,7 @@ type
 implementation
 
 uses
-  SSD.FlashId.Common, SSD.Utils;
+  SSD.FlashId.Common, SSD.Utils, SSD.I18n;
 
 constructor TFlashIdReader.Create(ADb: TNandDatabase);
 begin
@@ -71,7 +71,7 @@ begin
   begin
     Result := Default(TFlashIdResult);
     Result.Attempted := True;
-    Result.Message := 'NVMe Identify недоступен: ' + Id.ErrorMessage;
+    Result.Message := Localize('NVMe Identify недоступен: ', 'NVMe Identify unavailable: ') + Id.ErrorMessage;
     Exit;
   end;
   if ReadNvmeFlashId(Dev, Id, AForce, Res) then
@@ -81,7 +81,8 @@ begin
     Display := Format('%s (%s)', [Ctrl, NvmeFamilyDisplay(Family)]);
     Result := DecodeBanks(Res.Banks, Family, Display, True, '');
     if Length(Res.Banks) = 0 then
-      Result.Message := 'Flash ID прочитан, но банки NAND не обнаружены';
+      Result.Message := Localize('Flash ID прочитан, но банки NAND не обнаружены',
+        'Flash ID was read, but no NAND banks were detected');
   end
   else
   begin
@@ -114,7 +115,7 @@ begin
     Result := ReadSandforceSataFlashId(Dev, R)
   else
   begin
-    R.Error := 'неизвестное семейство SATA-контроллера: ' + AFamily;
+    R.Error := Localize('неизвестное семейство SATA-контроллера: ', 'unknown SATA controller family: ') + AFamily;
     Result := False;
   end;
 end;
@@ -137,7 +138,9 @@ begin
   if (F <> '') and (F <> 'smi') and (F <> 'maxio') and (F <> 'phison') and
     (F <> 'yeestor') and (F <> 'rtl') and (F <> 'sandforce') then
   begin
-    Result.Message := Format('Неизвестный тип SATA-контроллера: %s (доступно: smi, maxio, phison, yeestor, rtl, sandforce)', [AForce]);
+    Result.Message := Format(Localize(
+      'Неизвестный тип SATA-контроллера: %s (доступно: smi, maxio, phison, yeestor, rtl, sandforce)',
+      'Unknown SATA controller type: %s (available: smi, maxio, phison, yeestor, rtl, sandforce)'), [AForce]);
     Exit;
   end;
 
@@ -167,7 +170,8 @@ begin
         Display := Format('%s (%s)', [Display, SataFamilyDisplay(R.Family)]);
       Result := DecodeBanks(R.Banks, R.Family, Display, True, '');
       if Length(R.Banks) = 0 then
-        Result.Message := 'Flash ID прочитан, но банки NAND не обнаружены';
+        Result.Message := Localize('Flash ID прочитан, но банки NAND не обнаружены',
+          'Flash ID was read, but no NAND banks were detected');
       Exit;
     end;
     // Controller positively identified but Flash ID is unavailable
@@ -178,7 +182,8 @@ begin
       if Pos(LowerCase(SataFamilyDisplay(R.Family)), LowerCase(Display)) = 0 then
         Display := Format('%s (%s)', [Display, SataFamilyDisplay(R.Family)]);
       if R.Error = '' then
-        R.Error := 'Flash ID недоступен для этого контроллера';
+        R.Error := Localize('Flash ID недоступен для этого контроллера',
+          'Flash ID is not available for this controller');
       Result := DecodeBanks(nil, R.Family, Display, False, R.Error);
       Result.NeedsUnlock := R.NeedsUnlock;
       Exit;
@@ -188,7 +193,7 @@ begin
     if R.Error <> '' then
       Errors := Errors + R.Error
     else
-      Errors := Errors + Candidates[I] + ': неизвестная ошибка';
+      Errors := Errors + Candidates[I] + Localize(': неизвестная ошибка', ': unknown error');
   end;
 
   // Last resort in auto mode: some controllers expose Flash ID in ATA IDENTIFY
@@ -203,11 +208,12 @@ begin
   end;
 
   if Errors = '' then
-    Errors := 'нет поддерживаемого контроллера';
+    Errors := Localize('нет поддерживаемого контроллера', 'no supported controller');
   if F <> '' then
     Result := DecodeBanks(nil, F, '', False, Errors)
   else
-    Result := DecodeBanks(nil, '', '', False, 'SATA Flash ID не прочитан. Попытки: ' + Errors);
+    Result := DecodeBanks(nil, '', '', False,
+      Localize('SATA Flash ID не прочитан. Попытки: ', 'SATA Flash ID was not read. Attempts: ') + Errors);
 end;
 
 function TFlashIdReader.Read(Dev: TStorageDevice; const AForceFamily: string;
@@ -215,6 +221,17 @@ function TFlashIdReader.Read(Dev: TStorageDevice; const AForceFamily: string;
 begin
   if Dev.Info.IsNvme then
     Result := ReadNvme(Dev, AForceFamily)
+  else if (AForceFamily = '') and (Dev.Info.IsFlash or Dev.Info.IsMemoryCard) then
+  begin
+    // У USB-флешек и кардридеров нет ATA/NVMe-интерфейса: стандартные
+    // SCSI-команды не отдают Flash ID NAND. Не заваливаем пользователя
+    // перебором SATA-контроллеров и не путаем это с нехваткой прав.
+    Result := Default(TFlashIdResult);
+    Result.Attempted := True;
+    Result.Message := Localize(
+      'USB-контроллер не передаёт Flash ID стандартными командами (ограничение USB-накопителя, а не прав администратора)',
+      'The USB controller does not expose Flash ID via standard commands (a USB drive limitation, not an administrator rights issue)');
+  end
   else
     Result := ReadSata(Dev, AForceFamily, AAllowS17Unlock);
 end;

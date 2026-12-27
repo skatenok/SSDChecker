@@ -9,3 +9,6 @@ diag/
 *.log
 *.tmp
 .vs/
+src/app/SSD_Checker.exe
+src/app/SSD_Checker.res
+*.dproj.local

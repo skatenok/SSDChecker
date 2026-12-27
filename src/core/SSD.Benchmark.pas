@@ -16,7 +16,7 @@ function RunBenchmark(const ACfg: TBenchConfig; AProgress: TBenchProgressProc = 
 implementation
 
 uses
-  Winapi.Windows, SSD.WinApi;
+  Winapi.Windows, SSD.WinApi, SSD.I18n;
 
 const
   FILE_FLAG_NO_BUFFERING_ = $20000000;
@@ -93,9 +93,11 @@ begin
   if FHandle = INVALID_HANDLE_VALUE then
   begin
     if GetLastError = ERROR_ACCESS_DENIED then
-      OpenError := 'Отказано в доступе. Запустите программу от имени администратора (код 5).'
+      OpenError := Localize(
+        'Отказано в доступе. Запустите программу от имени администратора (код 5).',
+        'Access denied. Run the application as administrator (code 5).')
     else
-      OpenError := Format('%s (код %d)', [SysErrorMessage(GetLastError), GetLastError]);
+      OpenError := Format(Localize('%s (код %d)', '%s (code %d)'), [SysErrorText(GetLastError), GetLastError]);
   end;
 end;
 
@@ -209,22 +211,26 @@ begin
     // Validate parameters
     if (ACfg.BlockSize < 4096) or (ACfg.BlockSize > 1048576) or (ACfg.BlockSize mod 4096 <> 0) then
     begin
-      Result.ErrorMessage := 'Размер блока должен быть кратен 4096 (4 КБ .. 1 МБ)';
+      Result.ErrorMessage := Localize('Размер блока должен быть кратен 4096 (4 КБ .. 1 МБ)',
+        'Block size must be a multiple of 4096 (4 KB .. 1 MB)');
       Exit;
     end;
     if (ACfg.QueueDepth < 1) or (ACfg.QueueDepth > 64) then
     begin
-      Result.ErrorMessage := 'Глубина очереди должна быть от 1 до 64';
+      Result.ErrorMessage := Localize('Глубина очереди должна быть от 1 до 64',
+        'Queue depth must be between 1 and 64');
       Exit;
     end;
     if (ACfg.Seconds < 1) or (ACfg.Seconds > 600) then
     begin
-      Result.ErrorMessage := 'Длительность теста должна быть от 1 до 600 секунд';
+      Result.ErrorMessage := Localize('Длительность теста должна быть от 1 до 600 секунд',
+        'Test duration must be between 1 and 600 seconds');
       Exit;
     end;
     if ACfg.FileSizeMB < 16 then
     begin
-      Result.ErrorMessage := 'Размер области теста должен быть не менее 16 МБ';
+      Result.ErrorMessage := Localize('Размер области теста должен быть не менее 16 МБ',
+        'Test area size must be at least 16 MB');
       Exit;
     end;
     AreaBytes := UInt64(ACfg.FileSizeMB) * 1024 * 1024;
@@ -239,9 +245,11 @@ begin
       begin
         ErrCode := GetLastError;
         if ErrCode = ERROR_ACCESS_DENIED then
-          Result.ErrorMessage := 'Отказано в доступе. Запустите программу от имени администратора (код 5).'
+          Result.ErrorMessage := Localize(
+            'Отказано в доступе. Запустите программу от имени администратора (код 5).',
+            'Access denied. Run the application as administrator (code 5).')
         else
-          Result.ErrorMessage := Format('%s (код %d)', [SysErrorMessage(ErrCode), ErrCode]);
+          Result.ErrorMessage := Format(Localize('%s (код %d)', '%s (code %d)'), [SysErrorText(ErrCode), ErrCode]);
         Exit;
       end;
       try
@@ -249,7 +257,8 @@ begin
         Returned := 0;
         if not DeviceIoControl(H, IOCTL_DISK_GET_LENGTH_INFO, nil, 0, @Len, SizeOf(Len), Returned, nil) or (Len <= 0) then
         begin
-          Result.ErrorMessage := 'Не удалось определить размер диска: ' + SysErrorMessage(GetLastError);
+          Result.ErrorMessage := Localize('Не удалось определить размер диска: ',
+            'Failed to determine the disk size: ') + SysErrorText(GetLastError);
           Exit;
         end;
         DiskSize := UInt64(Len);
@@ -257,7 +266,8 @@ begin
           AreaBytes := (DiskSize div ACfg.BlockSize) * ACfg.BlockSize;
         if AreaBytes < ACfg.BlockSize * 16 then
         begin
-          Result.ErrorMessage := 'Диск слишком мал для выбранной области теста';
+          Result.ErrorMessage := Localize('Диск слишком мал для выбранной области теста',
+            'The disk is too small for the selected test area');
           Exit;
         end;
         // Pick a random aligned window inside the disk (read-only, any location is safe)
@@ -284,7 +294,9 @@ begin
       if H = INVALID_HANDLE_VALUE then
       begin
         ErrCode := GetLastError;
-        Result.ErrorMessage := 'Не удалось создать тестовый файл: ' + Format('%s (код %d)', [SysErrorMessage(ErrCode), ErrCode]);
+        Result.ErrorMessage := Localize('Не удалось создать тестовый файл: ',
+          'Failed to create the test file: ') + Format(Localize('%s (код %d)', '%s (code %d)'),
+          [SysErrorText(ErrCode), ErrCode]);
         Exit;
       end;
       FileCreated := True;
@@ -292,7 +304,8 @@ begin
         // Preallocate the file so random reads and writes operate inside the chosen area
         if not SetFilePointerEx(H, Int64(AreaBytes), nil, FILE_BEGIN) or not SetEndOfFile(H) then
         begin
-          Result.ErrorMessage := 'Не удалось задать размер тестового файла: ' + SysErrorMessage(GetLastError);
+          Result.ErrorMessage := Localize('Не удалось задать размер тестового файла: ',
+            'Failed to set the test file size: ') + SysErrorText(GetLastError);
           Exit;
         end;
       finally
@@ -385,7 +398,8 @@ begin
       Result.Ok := False
     else if (Result.Operations = 0) and not CancelledByUser then
     begin
-      Result.ErrorMessage := 'Ни одна операция не выполнена (ошибка ввода-вывода)';
+      Result.ErrorMessage := Localize('Ни одна операция не выполнена (ошибка ввода-вывода)',
+        'No operations completed (I/O error)');
       Result.Ok := False;
     end
     else

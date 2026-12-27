@@ -16,11 +16,13 @@ function ReportFilterString: string;
 implementation
 
 uses
-  System.Classes, System.StrUtils, SSD.Utils, SSD.Smart, SSD.Platform;
+  System.Classes, System.StrUtils, SSD.Utils, SSD.Smart, SSD.Platform, SSD.I18n;
 
 function ReportFilterString: string;
 begin
-  Result := 'HTML отчёт (*.html)|*.html|JSON (*.json)|*.json|Markdown (*.md)|*.md';
+  Result := Localize(
+    'HTML отчёт (*.html)|*.html|JSON (*.json)|*.json|Markdown (*.md)|*.md',
+    'HTML report (*.html)|*.html|JSON (*.json)|*.json|Markdown (*.md)|*.md');
 end;
 
 function JsonBool(AValue: Boolean): string;
@@ -232,56 +234,67 @@ begin
 
     Add('<div class="top"><div><h1>' + HtmlEscape(S.Info.Model) + '</h1>');
     Add('<div class="sub">' + HtmlEscape(Trim(S.Info.BusName + ' · ' + S.Info.MediaType + ' · ' + FormatBytes(S.Info.SizeBytes))) +
-      ' · прошивка ' + HtmlEscape(S.Info.Firmware) + '</div>');
-    Add('<div class="meta">Отчёт SSD Checker · ' + HtmlEscape(IfThen(S.CollectedAt <> '', S.CollectedAt, UtcNowIso)) + '</div></div>');
+      Localize(' · прошивка ', ' · firmware ') + HtmlEscape(S.Info.Firmware) + '</div>');
+    Add('<div class="meta">' + Localize('Отчёт SSD Checker', 'SSD Checker report') + ' · ' +
+      HtmlEscape(IfThen(S.CollectedAt <> '', S.CollectedAt, UtcNowIso)) + '</div></div>');
     Add('<div><span class="badge">' + HtmlEscape(S.OverallHealthText) + '</span></div></div>');
 
-    Add('<div class="card"><h2>Обзор</h2><table>');
+    Add('<div class="card"><h2>' + Localize('Обзор', 'Overview') + '</h2><table>');
     Kv := BuildOverviewKV(S);
     Add(HtmlKvRows(Kv));
     Add('</table></div>');
 
     if S.NvmeHealth.Available then
     begin
-      Add('<div class="card"><h2>Здоровье NVMe</h2><table>');
+      Add('<div class="card"><h2>' + Localize('Здоровье NVMe', 'NVMe health') + '</h2><table>');
       Add(HtmlKvRows(BuildNvmeHealthKv(S.NvmeHealth, S.Hmb)));
       Add('</table></div>');
     end;
 
     if S.Smart.Available then
     begin
-      Add('<div class="card"><h2>SMART-атрибуты (ATA)</h2><table>');
-      Add('<tr><td class="k"><b>ID</b></td><td><b>Атрибут</b></td><td><b>Value</b></td><td><b>Worst</b></td><td><b>Thr</b></td><td><b>Raw</b></td><td><b>Статус</b></td></tr>');
+      Add('<div class="card"><h2>' + Localize('SMART-атрибуты (ATA)', 'SMART attributes (ATA)') + '</h2><table>');
+      Add('<tr><td class="k"><b>ID</b></td><td><b>' + Localize('Атрибут', 'Attribute') +
+        '</b></td><td><b>Value</b></td><td><b>Worst</b></td><td><b>Thr</b></td><td><b>Raw</b></td><td><b>' +
+        Localize('Статус', 'Status') + '</b></td></tr>');
       for I := 0 to High(S.Smart.Attributes) do
       begin
-        Add('<tr><td>' + IntToStr(S.Smart.Attributes[I].Id) + '</td><td>' + HtmlEscape(S.Smart.Attributes[I].Name) +
+        Add('<tr><td>' + IntToStr(S.Smart.Attributes[I].Id) + '</td><td>' +
+          HtmlEscape(AtaAttrName(S.Smart.Attributes[I].Id)) +
           '</td><td>' + IntToStr(S.Smart.Attributes[I].Value) + '</td><td>' + IntToStr(S.Smart.Attributes[I].Worst) +
-          '</td><td>' + IntToStr(S.Smart.Attributes[I].Threshold) + '</td><td class="mono">' + HtmlEscape(S.Smart.Attributes[I].RawDisplay) +
-          '</td><td>' + HtmlEscape(S.Smart.Attributes[I].StatusText) + '</td></tr>');
+          '</td><td>' + IntToStr(S.Smart.Attributes[I].Threshold) + '</td><td class="mono">' +
+          HtmlEscape(S.Smart.Attributes[I].RawDisplay) +
+          '</td><td>' + HtmlEscape(SmartStatusText(S.Smart.Attributes[I].Status,
+            S.Smart.Attributes[I].StatusText)) + '</td></tr>');
       end;
       Add('</table></div>');
     end;
 
     if not S.NvmeHealth.Available and not S.Smart.Available then
-      Add('<div class="card"><h2>Здоровье</h2><p class="muted">SMART/Health недоступен: ' +
+      Add('<div class="card"><h2>' + Localize('Здоровье', 'Health') + '</h2><p class="muted">' +
+        Localize('SMART/Health недоступен: ', 'SMART/Health unavailable: ') +
         HtmlEscape(IfThen(S.NvmeHealth.ErrorMessage <> '', S.NvmeHealth.ErrorMessage, S.Smart.ErrorMessage)) + '</p></div>');
 
     Add('<div class="card"><h2>NAND Flash</h2>');
     if S.Flash.Attempted and S.Flash.Supported and (Length(S.Flash.Banks) > 0) then
     begin
-      Add('<p class="muted">Контроллер: <b>' + HtmlEscape(S.Flash.ControllerName) + '</b></p>');
-      Add('<table><tr><td class="k"><b>Bank</b></td><td><b>Flash ID</b></td><td><b>Расшифровка</b></td></tr>');
+      Add('<p class="muted">' + Localize('Контроллер: ', 'Controller: ') + '<b>' +
+        HtmlEscape(S.Flash.ControllerName) + '</b></p>');
+      Add('<table><tr><td class="k"><b>Bank</b></td><td><b>Flash ID</b></td><td><b>' +
+        Localize('Расшифровка', 'Decode') + '</b></td></tr>');
       for I := 0 to High(S.Flash.Banks) do
         Add('<tr><td>Bank' + Format('%.2d', [S.Flash.Banks[I].BankNum]) + '</td><td class="mono">' +
           HtmlEscape(S.Flash.Banks[I].Hex) + '</td><td>' + HtmlEscape(S.Flash.Banks[I].Description) + '</td></tr>');
       Add('</table>');
     end
     else
-      Add('<p class="muted">' + HtmlEscape(IfThen(S.Flash.Message <> '', S.Flash.Message, 'Flash ID не запрашивался')) + '</p>');
+      Add('<p class="muted">' + HtmlEscape(IfThen(S.Flash.Message <> '', S.Flash.Message,
+        Localize('Flash ID не запрашивался', 'Flash ID was not requested'))) + '</p>');
     Add('</div>');
 
     Add('<div class="grid"><div class="card"><h2>TRIM</h2><table>' + HtmlKvRows(BuildTrimKv(S.Trim)) + '</table></div>');
-    Add('<div class="card"><h2>Сводка</h2><pre>' + HtmlEscape(BuildSummaryText(S)) + '</pre></div></div>');
+    Add('<div class="card"><h2>' + Localize('Сводка', 'Summary') + '</h2><pre>' +
+      HtmlEscape(BuildSummaryText(S)) + '</pre></div></div>');
 
     Add('</div></body></html>');
     Result := L.Text;
@@ -294,7 +307,8 @@ function MdKvTable(const AKv: TKeyValueArray): string;
 var
   I: Integer;
 begin
-  Result := '| Параметр | Значение |' + sLineBreak + '|---|---|' + sLineBreak;
+  Result := '| ' + Localize('Параметр', 'Parameter') + ' | ' + Localize('Значение', 'Value') +
+    ' |' + sLineBreak + '|---|---|' + sLineBreak;
   for I := 0 to High(AKv) do
     Result := Result + '| ' + StringReplace(AKv[I].Key, '|', '\|', [rfReplaceAll]) + ' | ' +
       StringReplace(AKv[I].Value, '|', '\|', [rfReplaceAll]) + ' |' + sLineBreak;
@@ -316,48 +330,51 @@ begin
   try
     Add('# SSD Checker — ' + S.Info.Model);
     Add('');
-    Add('**Состояние:** ' + S.OverallHealthText + ' — ' + S.OverallHealthDetails);
+    Add(Localize('**Состояние:** ', '**Health:** ') + S.OverallHealthText + ' — ' + S.OverallHealthDetails);
     Add('');
-    Add('Сформировано: ' + IfThen(S.CollectedAt <> '', S.CollectedAt, UtcNowIso));
+    Add(Localize('Сформировано: ', 'Generated: ') + IfThen(S.CollectedAt <> '', S.CollectedAt, UtcNowIso));
     Add('');
-    Add('## Обзор');
+    Add('## ' + Localize('Обзор', 'Overview'));
     Add('');
     Add(MdKvTable(BuildOverviewKV(S)));
-    Add('## Здоровье');
+    Add('## ' + Localize('Здоровье', 'Health'));
     Add('');
     if S.NvmeHealth.Available then
       Add(MdKvTable(BuildNvmeHealthKv(S.NvmeHealth, S.Hmb)))
     else if S.Smart.Available then
     begin
-      Add('| ID | Атрибут | Value | Worst | Thr | Raw | Статус |');
+      Add('| ID | ' + Localize('Атрибут', 'Attribute') + ' | Value | Worst | Thr | Raw | ' +
+        Localize('Статус', 'Status') + ' |');
       Add('|---|---|---|---|---|---|---|');
       for I := 0 to High(S.Smart.Attributes) do
         Add(Format('| %d | %s | %d | %d | %d | %s | %s |', [S.Smart.Attributes[I].Id,
-          S.Smart.Attributes[I].Name, S.Smart.Attributes[I].Value, S.Smart.Attributes[I].Worst,
-          S.Smart.Attributes[I].Threshold, S.Smart.Attributes[I].RawDisplay, S.Smart.Attributes[I].StatusText]));
+          AtaAttrName(S.Smart.Attributes[I].Id), S.Smart.Attributes[I].Value, S.Smart.Attributes[I].Worst,
+          S.Smart.Attributes[I].Threshold, S.Smart.Attributes[I].RawDisplay,
+          SmartStatusText(S.Smart.Attributes[I].Status, S.Smart.Attributes[I].StatusText)]));
       Add('');
     end
     else
-      Add('SMART/Health недоступен.');
+      Add(Localize('SMART/Health недоступен.', 'SMART/Health unavailable.'));
     Add('');
     Add('## NAND Flash');
     Add('');
     if S.Flash.Attempted and S.Flash.Supported and (Length(S.Flash.Banks) > 0) then
     begin
-      Add('Контроллер: **' + S.Flash.ControllerName + '**');
+      Add(Localize('Контроллер: ', 'Controller: ') + '**' + S.Flash.ControllerName + '**');
       Add('');
-      Add('| Bank | Flash ID | Расшифровка |');
+      Add('| Bank | Flash ID | ' + Localize('Расшифровка', 'Decode') + ' |');
       Add('|---|---|---|');
       for I := 0 to High(S.Flash.Banks) do
         Add(Format('| Bank%.2d | `%s` | %s |', [S.Flash.Banks[I].BankNum, S.Flash.Banks[I].Hex, S.Flash.Banks[I].Description]));
     end
     else
-      Add(IfThen(S.Flash.Message <> '', S.Flash.Message, 'Flash ID не запрашивался'));
+      Add(IfThen(S.Flash.Message <> '', S.Flash.Message,
+        Localize('Flash ID не запрашивался', 'Flash ID was not requested')));
     Add('');
     Add('## TRIM');
     Add('');
     Add(MdKvTable(BuildTrimKv(S.Trim)));
-    Add('## Сводка');
+    Add('## ' + Localize('Сводка', 'Summary'));
     Add('');
     Add('```');
     Sl := BuildSummaryText(S);

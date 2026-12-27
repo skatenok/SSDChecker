@@ -29,13 +29,20 @@ procedure SaveDiagText(const AName, AText: string);
 
 implementation
 
+uses
+  SSD.I18n;
+
 function FormatBytes(ABytes: Int64): string;
-const
-  Units: array[0..4] of string = ('Б', 'КБ', 'МБ', 'ГБ', 'ТБ');
 var
   V: Double;
   I: Integer;
+  Units: array[0..4] of string;
 begin
+  Units[0] := Localize('Б', 'B');
+  Units[1] := Localize('КБ', 'KB');
+  Units[2] := Localize('МБ', 'MB');
+  Units[3] := Localize('ГБ', 'GB');
+  Units[4] := Localize('ТБ', 'TB');
   V := ABytes;
   I := 0;
   while (Abs(V) >= 1000) and (I < High(Units)) do
