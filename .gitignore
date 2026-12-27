@@ -5,6 +5,8 @@ dist/
 release/
 __history/
 diag/
+docs/
+tools/
 *.dcu
 *.log
 *.tmp
