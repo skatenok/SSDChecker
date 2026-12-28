@@ -21,7 +21,7 @@ SSD Checker is a native Windows x64 diagnostic utility built with **Delphi 13 (V
 - **SMART** — ATA SMART attributes for SATA drives and the NVMe SMART/Health log for NVMe drives. Click any row to display a detailed description in the bottom panel. Error attributes explain the likely cause, possible consequences, and what to check.
 - **NAND Flash** — Flash ID and NAND decoding for supported controllers, with bank-by-bank output and an optional manual controller-family selection.
 - **Tools** — TRIM check, HMB check, random I/O benchmark, and NVMe Secure Erase (Format NVM) with double confirmation.
-- **Volume Check** — writes files to free space in the selected folder, then reads and verifies them, similar to `h2testw`. Supports a size limit, preserves the existing partition structure, splits files automatically for FAT32/FAT16, shows an interactive speed chart, and allows saving the chart as PNG. The default target folder is `<volume root>\temp_test_disk`.
+- **Volume Check** — has a top mode switcher between full verification (h2testw-like) and quick check (ValiDrive-like). Full mode writes files to free space, verifies them, supports a size limit, automatic deletion of created test files after verification (enabled by default), selects graph precision by time or block size, preserves the existing partition structure, splits files automatically for FAT32/FAT16, shows an interactive speed chart (available full screen during and after the test, with average, minimum, and maximum speeds for write and read), and allows saving the chart as PNG. Quick mode creates temporary files spanning free space, writes random data to 576 evenly spaced 64 KB samples, reads them back in a different order, shows a 32×18 sector map (validated / read error / write error / no storage / pending), and always deletes the created files automatically. The default target folder is `<volume root>\temp_test_disk`.
 - **Report** — saves the current drive snapshot as HTML, JSON, or Markdown.
 - **Interface** — Russian / English switch (`RU | EN`), theme switch, high-DPI support, resizable columns, and copy commands in tables and text areas. The default language follows the Windows UI language; a manual choice is remembered for the current user.
 - **Diagnostics** — raw command dumps are stored per day and per drive under `diag\YYYY-MM-DD\<disk>\` next to the executable. Existing day folders are never deleted automatically.
@@ -108,19 +108,16 @@ styles\Windows11_Modern_Light.vsf
 
 ## Build a release
 
-```powershell
-.\tools\make_release.ps1 -Version 1.2.0
-```
-
-The script runs `build.ps1`, creates the portable archive `dist\SSDChecker-1.2.0-win64.zip`, and, if Inno Setup 6 (`ISCC.exe`) is installed, builds the installer `dist\SSDChecker-Setup-1.2.0.exe` using `installer\SSDChecker.iss`. Upload the files from `dist\` to a GitHub Release with the version tag, for example `v1.2.0`.
+Run `.\build.ps1`, then create the portable archive `dist\SSDChecker-1.2.1-win64.zip` from the files in `bin\`. If Inno Setup 6 (`ISCC.exe`) is installed, build the installer `dist\SSDChecker-Setup-1.2.1.exe` from `installer\SSDChecker.iss`. Upload the files from `dist\` to a GitHub Release with the version tag, for example `v1.2.1`.
 
 ## Limitations
 
-- Flash ID support: NVMe — SMI, Phison, Maxio, Realtek, Marvell, Innogrit, Tenafe; SATA — SMI, Maxio/JMicron, Phison S11, Phison S17, Yeestor, Realtek, SandForce. Proprietary WD/SanDisk and Samsung controllers are not supported; VID/SSVID and the list of supported families are shown instead.
+- Flash ID support: NVMe — SMI, Phison, Maxio, Realtek, Marvell, Innogrit, Tenafe; SATA — SMI, Maxio/JMicron, Phison S11, Phison S17, Yeestor, Realtek, SandForce. Proprietary Samsung, WD/SanDisk, SK hynix, Intel Optane, Micron/Crucial P5/P5 Plus, Kioxia/Toshiba XG OEM, Apple, and Solidigm P44 Pro (SK hynix controller) drives are detected immediately and skipped without sending vendor commands; a concise “Flash ID is not supported: proprietary … controller” message is shown instead. Mixed-brand models that use supported third-party controllers (for example Crucial P1/P2/P3/P3 Plus, Intel 660p/670p, Solidigm P41 Plus, Kioxia Exceria) are not blocked.
 - Phison S17 (firmware `SH...`): normal scanning and full diagnostics are read-only and do not unlock the controller. Unlocking for Flash ID is performed only by the **Read Flash ID** button after two separate confirmations; this sends engineering ATA/VUC commands (C4/C5/C6) that change the controller state.
 - Secure Erase is implemented only for NVMe (Format NVM) with double confirmation. SATA Secure Erase/Sanitize is not implemented.
 - Vendor-specific Flash ID commands are executed at your own risk; some firmware versions may fail or behave differently.
 - Volume Check writes large temporary files and consumes free space. Make sure important data is backed up and enough free space remains.
+- Quick check is intended for NTFS: with administrator rights the temporary file is fully allocated without zero-filling, and without them a sparse file is used. On file systems that do not support these modes the quick check reports an error; the full verification mode remains available.
 - Diagnostic dumps are stored by day and drive under `diag\YYYY-MM-DD\<disk>\` next to the executable; old day folders are never removed.
 
 ## Acknowledgements and sources

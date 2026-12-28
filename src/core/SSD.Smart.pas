@@ -9,7 +9,9 @@ uses
 
 function ParseAtaIdentify(const Buf: TBytes): TAtaIdentifyInfo;
 function ParseAtaSmart(const Buf: TBytes): TSmartInfo; overload;
+function ParseAtaSmart(const Buf: TBytes; AIsSsd: Boolean): TSmartInfo; overload;
 function ParseAtaSmart(const Buf, AThresholds: TBytes): TSmartInfo; overload;
+function ParseAtaSmart(const Buf, AThresholds: TBytes; AIsSsd: Boolean): TSmartInfo; overload;
 function ParseNvmeHealthLog(const Buf: TBytes): TNvmeHealth;
 procedure ApplyAtaSmartQuirks(var AInfo: TSmartInfo; const AModel: string);
 function NvmeCriticalWarningText(AWarning: Byte): string;
@@ -441,10 +443,22 @@ function ParseAtaSmart(const Buf: TBytes): TSmartInfo;
 var
   NoThresholds: TBytes;
 begin
-  Result := ParseAtaSmart(Buf, NoThresholds);
+  Result := ParseAtaSmart(Buf, NoThresholds, False);
+end;
+
+function ParseAtaSmart(const Buf: TBytes; AIsSsd: Boolean): TSmartInfo;
+var
+  NoThresholds: TBytes;
+begin
+  Result := ParseAtaSmart(Buf, NoThresholds, AIsSsd);
 end;
 
 function ParseAtaSmart(const Buf, AThresholds: TBytes): TSmartInfo;
+begin
+  Result := ParseAtaSmart(Buf, AThresholds, False);
+end;
+
+function ParseAtaSmart(const Buf, AThresholds: TBytes; AIsSsd: Boolean): TSmartInfo;
 var
   I, Off: Integer;
   A: TSmartAttr;
@@ -551,8 +565,12 @@ begin
     end
     else
     begin
-      // Raw-driven checks for critical SSD/HDD attributes
-      if (A.Id in [5, 187, 196, 197, 198]) and (Raw > 0) then
+      // Сырые счётчики секторов, как в CrystalDiskInfo: у SSD ненулевые raw
+      // не переводят накопитель в «Внимание» — состояние оценивается по
+      // нормализованным значениям и порогам производителя. У HDD предупреждаем
+      // по 5/197/198 (переназначенные, ожидающие и неисправимые сектора);
+      // 187 и 196 бывают большими и на исправных дисках, поэтому только порог.
+      if (not AIsSsd) and (A.Id in [5, 197, 198]) and (Raw > 0) then
       begin
         A.Status := sasWarning;
         A.StatusText := Localize('Проверить', 'Check');

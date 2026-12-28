@@ -24,7 +24,13 @@ type
     Phase: TH2TestPhase;
     Fraction: Double;
     SpeedMBps: Double;
+    // Накопленные значения на конец интервала — нужны для пересчёта
+    // графика под выбранную точность (по времени или по объёму).
+    DoneBytes: UInt64;
+    ElapsedSec: Double;
   end;
+
+  THtPrecisionMode = (hpmTime, hpmBytes);
 
   TH2TestConfig = record
     Folder: string;
@@ -64,12 +70,17 @@ function H2TestGetFreeBytes(const AFolder: string; out AFreeBytes: UInt64;
 function H2TestPlanBytes(AFreeBytes: UInt64; ALimitMB, ABlockSize: Cardinal): UInt64;
 function H2TestPlanFileSizes(ATotalBytes, AMaxFileBytes: UInt64;
   ABlockSize: Cardinal): TArray<UInt64>;
+function H2TestMaxFileBytes(const AFolder: string): UInt64;
 function H2TestIsTestFileName(const AFileName: string): Boolean;
 function H2TestFindFiles(const AFolder: string): TArray<string>;
 function H2TestDeleteFiles(const AFiles: array of string; out ADeleted: Integer;
   out AError: string): Boolean;
 function RunH2Test(const ACfg: TH2TestConfig; AProgress: TH2TestProgressProc = nil;
   ACancel: TH2TestCancelFunc = nil; APump: TH2TestPumpProc = nil): TH2TestResult;
+function BuildHtGraphSeries(const ARaw: TArray<TH2TestSample>;
+  APhase: TH2TestPhase; AMode: THtPrecisionMode; APrecisionValue: Double;
+  ATotalBytes: UInt64; AViewL, AViewR: Double;
+  AMaxPoints: Integer): TArray<TH2TestSample>;
 
 implementation
 
@@ -364,10 +375,13 @@ end;
 function RunH2Test(const ACfg: TH2TestConfig; AProgress: TH2TestProgressProc;
   ACancel: TH2TestCancelFunc; APump: TH2TestPumpProc): TH2TestResult;
 const
-  SAMPLE_INTERVAL_SEC = 0.25;
+  // Базовый сбор графика — максимально подробный (10 точек/с); более
+  // крупная точность получается пересчётом в BuildHtGraphSeries.
+  SAMPLE_INTERVAL_SEC = 0.1;
 var
   Folder, BaseName, Path, Err, IoError: string;
   FreeBytes, TotalBytes, ChunkBytes, PhaseDone, LastSampleBytes: UInt64;
+  SampleElapsedSec: Double;
   BlockSize, Salt, Written, ReadCount, ErrCode: Cardinal;
   FileSizes, PlannedSizes: TArray<UInt64>;
   FileIdx, FileCount, BlockIdx: Integer;
@@ -420,11 +434,14 @@ var
     end;
     LastSampleSpeed := SpeedNow;
     Sample.Phase := Phase;
+    SampleElapsedSec := SampleElapsedSec + Dt;
     if TotalBytes > 0 then
       Sample.Fraction := Done / TotalBytes
     else
       Sample.Fraction := 0;
     Sample.SpeedMBps := SpeedNow;
+    Sample.DoneBytes := Done;
+    Sample.ElapsedSec := SampleElapsedSec;
     if Assigned(AProgress) then
       AProgress(Sample, Phase, Done, TotalBytes, (NowT - StartTick) / Freq);
     LastSampleTick := NowT;
@@ -454,6 +471,7 @@ var
     PhaseDone := 0;
     LastSampleBytes := 0;
     LastSampleSpeed := 0;
+    SampleElapsedSec := 0;
     QueryPerformanceCounter(PhaseStartTick);
     LastSampleTick := PhaseStartTick;
   end;
@@ -733,6 +751,183 @@ begin
   if (not Cancelled) and (Result.ErrorMessage = '') and (Result.ErrorCount > 0) then
     Result.ErrorMessage := Result.FirstError;
   Result.Ok := (not Cancelled) and (Result.ErrorMessage = '') and (Result.ErrorCount = 0);
+end;
+
+function BuildHtGraphSeries(const ARaw: TArray<TH2TestSample>;
+  APhase: TH2TestPhase; AMode: THtPrecisionMode; APrecisionValue: Double;
+  ATotalBytes: UInt64; AViewL, AViewR: Double;
+  AMaxPoints: Integer): TArray<TH2TestSample>;
+var
+  I, OutN: Integer;
+  PrevDone, CurDone, IntBytes, TotalBytes: UInt64;
+  PrevFrac, CurFrac, PrevElapsed, CurElapsed, IntTime: Double;
+  TotalTime, ViewSpan, Step, VisibleMetric: Double;
+  PosMetric, StopMetric, BucketEnd, PieceEnd: Double;
+  BucketBytes, BucketTime, FracAtEnd, PieceBytes, PieceTime: Double;
+  HaveAccum, IsBytes: Boolean;
+  Sample: TH2TestSample;
+
+  procedure EmitBucket;
+  begin
+    if (not HaveAccum) or (BucketTime <= 0) then
+      Exit;
+    if (FracAtEnd < AViewL - 1e-9) or (FracAtEnd > AViewR + 1e-9) then
+    begin
+      BucketBytes := 0;
+      BucketTime := 0;
+      HaveAccum := False;
+      Exit;
+    end;
+    Sample := Default(TH2TestSample);
+    Sample.Phase := APhase;
+    Sample.Fraction := FracAtEnd;
+    Sample.SpeedMBps := (BucketBytes / 1e6) / BucketTime;
+    SetLength(Result, OutN + 1);
+    Result[OutN] := Sample;
+    Inc(OutN);
+    BucketBytes := 0;
+    BucketTime := 0;
+    HaveAccum := False;
+  end;
+
+begin
+  SetLength(Result, 0);
+  OutN := 0;
+  if Length(ARaw) = 0 then
+    Exit;
+
+  TotalTime := 0;
+  TotalBytes := ATotalBytes;
+  for I := High(ARaw) downto 0 do
+    if ARaw[I].Phase = APhase then
+    begin
+      TotalTime := ARaw[I].ElapsedSec;
+      if TotalBytes = 0 then
+        TotalBytes := ARaw[I].DoneBytes;
+      Break;
+    end;
+  if TotalTime <= 0 then
+    Exit;
+
+  ViewSpan := AViewR - AViewL;
+  if ViewSpan <= 1e-9 then
+    ViewSpan := 1;
+  IsBytes := AMode = hpmBytes;
+  Step := APrecisionValue;
+
+  if IsBytes then
+  begin
+    if Step < 1 then
+      Step := H2TEST_DEFAULT_BLOCK;
+    if AMaxPoints > 0 then
+    begin
+      VisibleMetric := TotalBytes * ViewSpan;
+      if (VisibleMetric > 0) and (VisibleMetric / Step > AMaxPoints) then
+        Step := VisibleMetric / AMaxPoints;
+    end;
+    if Step < 1 then
+      Step := 1;
+  end
+  else
+  begin
+    if Step <= 0 then
+      Step := 0.25;
+    if AMaxPoints > 0 then
+    begin
+      VisibleMetric := TotalTime * ViewSpan;
+      if (VisibleMetric > 0) and (VisibleMetric / Step > AMaxPoints) then
+        Step := VisibleMetric / AMaxPoints;
+    end;
+    if Step < 0.001 then
+      Step := 0.001;
+  end;
+
+  PrevDone := 0;
+  PrevFrac := 0;
+  PrevElapsed := 0;
+  BucketBytes := 0;
+  BucketTime := 0;
+  FracAtEnd := 0;
+  HaveAccum := False;
+
+  for I := 0 to High(ARaw) do
+  begin
+    if ARaw[I].Phase <> APhase then
+      Continue;
+    CurDone := ARaw[I].DoneBytes;
+    CurFrac := ARaw[I].Fraction;
+    CurElapsed := ARaw[I].ElapsedSec;
+    if CurDone < PrevDone then
+      CurDone := PrevDone;
+    if CurElapsed < PrevElapsed then
+      CurElapsed := PrevElapsed;
+    IntBytes := CurDone - PrevDone;
+    IntTime := CurElapsed - PrevElapsed;
+
+    // Точки вне видимой области не пересчитываем.
+    if CurFrac < AViewL - 1e-12 then
+    begin
+      PrevDone := CurDone;
+      PrevFrac := CurFrac;
+      PrevElapsed := CurElapsed;
+      Continue;
+    end;
+    if PrevFrac > AViewR + 1e-12 then
+      Break;
+
+    if (IntBytes > 0) and (IntTime > 0) then
+    begin
+      if IsBytes then
+      begin
+        PosMetric := PrevDone;
+        StopMetric := CurDone;
+      end
+      else
+      begin
+        PosMetric := PrevElapsed;
+        StopMetric := CurElapsed;
+      end;
+
+      while PosMetric < StopMetric - 1e-12 do
+      begin
+        BucketEnd := (Floor(PosMetric / Step) + 1) * Step;
+        if BucketEnd <= PosMetric + 1e-12 then
+          BucketEnd := PosMetric + Step;
+        if BucketEnd < StopMetric then
+          PieceEnd := BucketEnd
+        else
+          PieceEnd := StopMetric;
+
+        if IsBytes then
+        begin
+          PieceBytes := PieceEnd - PosMetric;
+          PieceTime := IntTime * (PieceBytes / IntBytes);
+          FracAtEnd := PrevFrac + (CurFrac - PrevFrac) *
+            ((PieceEnd - PrevDone) / IntBytes);
+        end
+        else
+        begin
+          PieceTime := PieceEnd - PosMetric;
+          PieceBytes := IntBytes * (PieceTime / IntTime);
+          FracAtEnd := PrevFrac + (CurFrac - PrevFrac) *
+            ((PieceEnd - PrevElapsed) / IntTime);
+        end;
+
+        BucketBytes := BucketBytes + PieceBytes;
+        BucketTime := BucketTime + PieceTime;
+        HaveAccum := True;
+        PosMetric := PieceEnd;
+
+        if PieceEnd >= BucketEnd - 1e-9 then
+          EmitBucket;
+      end;
+    end;
+
+    PrevDone := CurDone;
+    PrevFrac := CurFrac;
+    PrevElapsed := CurElapsed;
+  end;
+  EmitBucket;
 end;
 
 end.

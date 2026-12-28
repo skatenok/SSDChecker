@@ -11,7 +11,8 @@ uses
   Winapi.Windows, Winapi.Messages, Vcl.Graphics, Vcl.Controls, Vcl.Forms,
   Vcl.Dialogs, Vcl.StdCtrls, Vcl.ExtCtrls, Vcl.ComCtrls, Vcl.Menus, Vcl.Themes, Vcl.Clipbrd,
   SSD.Types, SSD.Utils, SSD.NandDb, SSD.Platform, SSD.WinApi, SSD.Service, SSD.Smart,
-  SSD.FlashId, SSD.Report, SSD.Benchmark, SSD.H2Test, SSD.Update, SSD.I18n;
+  SSD.FlashId, SSD.Report, SSD.Benchmark, SSD.H2Test, SSD.QuickTest,
+  SSD.Update, SSD.I18n;
 
 procedure EnableHighDpi;
 
@@ -37,6 +38,22 @@ type
     property OnGraphPaint: TNotifyEvent read FOnGraphPaint write FOnGraphPaint;
   end;
 
+  // Мягкая скруглённая вкладка-переключатель с акцентной полосой.
+  THtModeTab = class(TPanel)
+  private
+    FActive: Boolean;
+    FActiveBg, FActiveBorder, FActiveText: TColor;
+    FIdleBg, FIdleBorder, FIdleText: TColor;
+    procedure SetActive(AValue: Boolean);
+  protected
+    procedure Paint; override;
+  public
+    constructor Create(AOwner: TComponent); override;
+    procedure SetColors(AActiveBg, AActiveBorder, AActiveText: TColor;
+      AIdleBg, AIdleBorder, AIdleText: TColor);
+    property Active: Boolean read FActive write SetActive;
+  end;
+
   TSnapshotCacheEntry = record
     Key: string;
     Snapshot: TDriveSnapshot;
@@ -51,6 +68,8 @@ type
     DangerText, AdminOk, AdminWarn: TColor;
     SegBg, SegText, SegActiveBg, SegActiveText: TColor;
   end;
+
+  THtTestMode = (htmFull, htmQuick);
 
   TMainForm = class(TForm)
   private
@@ -94,10 +113,18 @@ type
     lblHtPath, lblHtFree, lblHtLimit, lblHtStatus: TLabel;
     edtHtPath, edtHtLimit: TEdit;
     btnHtPath, btnHtStart, btnHtCancel, btnHtDelete: TButton;
+    chkHtAutoDelete: TCheckBox;
+    lblHtPrecision: TLabel;
+    rbHtPrecTime, rbHtPrecSize: TRadioButton;
+    cbHtPrecision: TComboBox;
+    lblHtSpeedStats: TLabel;
     pbHt: TProgressBar;
     pbHtGraph: TPaintBox;
     mmHtRes: TMemo;
     FHtFullForm: TForm;
+    FHtFullTop: TPanel;
+    FHtFullTitle, FHtFullHint, FHtFullStats: TLabel;
+    FHtFullSave, FHtFullClose: TButton;
     FHtFullGraph: THtGraphView;
     FHtGraphMenu: TPopupMenu;
     miHtGraphOpen, miHtGraphSave: TMenuItem;
@@ -108,6 +135,24 @@ type
     FHtPanStartX: Integer;
     FHtPanStartL, FHtPanStartR: Double;
     FHtPanNextPaint: UInt64;
+    // Быстрая проверка (аналог ValiDrive)
+    pnlHtMode: TPanel;
+    segHtFull, segHtQuick: THtModeTab;
+    gbHQuick: TGroupBox;
+    lblQuickPath, lblQuickInfo, lblQuickStatus: TLabel;
+    edtQuickPath: TEdit;
+    btnQuickPath, btnQuickStart, btnQuickCancel: TButton;
+    pbQuick: TProgressBar;
+    pbQuickMap: TPaintBox;
+    mmQuickRes: TMemo;
+    FHtMode: THtTestMode;
+    FQuickRunning: Boolean;
+    FQuickWorker: TThread;
+    FQuickTimer: TTimer;
+    FQuickCells: TArray<TQuickCellStatus>;
+    FQuickPhase: TQuickCheckPhase;
+    FQuickDone: Integer;
+    FQuickResult: TQuickCheckResult;
     FHealthBaseText: string;
     // Report
     lblReportHint, lblReportPath: TLabel;
@@ -131,6 +176,10 @@ type
     FSnapshot: TDriveSnapshot;
     FBenchCancel: Boolean;
     FHtCancel, FHtRunning: Boolean;
+    FHtAutoDeleteRun, FHtUpdatingPrec: Boolean;
+    FHtPrecMode: THtPrecisionMode;
+    FHtPrecTimeIdx, FHtPrecSizeIdx: Integer;
+    FHtTotalBytes: UInt64;
     FHtSamples: TArray<TH2TestSample>;
     FHtTrackedFiles: TArray<string>;
     FBusy: Boolean;
@@ -242,6 +291,25 @@ type
     procedure btnHtStartClick(Sender: TObject);
     procedure btnHtCancelClick(Sender: TObject);
     procedure btnHtDeleteClick(Sender: TObject);
+    procedure rbHtPrecClick(Sender: TObject);
+    procedure cbHtPrecisionChange(Sender: TObject);
+    procedure UpdateHtPrecisionItems;
+    procedure UpdateHtGraphPrecision;
+    function CalcHtSpeedStats(APhase: TH2TestPhase; out AAvg, AMin, AMax: Double): Boolean;
+    procedure UpdateHtSpeedStatsLabel;
+    procedure segHtModeClick(Sender: TObject);
+    procedure UpdateHtModeColors;
+    procedure UpdateQuickInfo;
+    procedure edtQuickPathChange(Sender: TObject);
+    procedure btnQuickPathClick(Sender: TObject);
+    procedure btnQuickStartClick(Sender: TObject);
+    procedure btnQuickCancelClick(Sender: TObject);
+    procedure QuickMapPaint(Sender: TObject);
+    procedure QuickTimerTick(Sender: TObject);
+    procedure UpdateQuickFromWorker;
+    procedure FinishQuickTest;
+    procedure ShowQuickResultText;
+    procedure ResetQuickResult;
     procedure edtHtPathChange(Sender: TObject);
     procedure HtGraphPaint(Sender: TObject);
     procedure HtGraphClick(Sender: TObject);
@@ -249,6 +317,7 @@ type
     procedure HtGraphMenuSaveClick(Sender: TObject);
     procedure HtFullGraphPaint(Sender: TObject);
     procedure HtFullFormKeyDown(Sender: TObject; var Key: Word; Shift: TShiftState);
+    procedure HtFullFormResize(Sender: TObject);
     procedure btnHtFullSaveClick(Sender: TObject);
     procedure btnHtFullCloseClick(Sender: TObject);
     procedure ShowHtFullGraph;
@@ -261,6 +330,8 @@ type
     procedure AddHtSample(const ASample: TH2TestSample);
     procedure HtFullGraphMouseWheel(Sender: TObject; Shift: TShiftState;
       WheelDelta: Integer; MousePos: TPoint; var Handled: Boolean);
+    function HtFullGraphZoomAt(AWheelDelta: Integer;
+      const AScreenPos: TPoint): Boolean;
     procedure HtFullGraphMouseDown(Sender: TObject; Button: TMouseButton;
       Shift: TShiftState; X, Y: Integer);
     procedure HtFullGraphMouseMove(Sender: TObject; Shift: TShiftState; X, Y: Integer);
@@ -271,6 +342,7 @@ type
     procedure UpdateHtGraphCursor;
     procedure UpdateHtFreeSpace;
     procedure UpdateHtDeleteButton;
+    procedure ResetHtFullResult;
     procedure AddHtTrackedFile(const APath: string);
     procedure btnSecureEraseClick(Sender: TObject);
     procedure btnSaveHtmlClick(Sender: TObject);
@@ -314,6 +386,13 @@ uses
 
 const
   IOCTL_STORAGE_GET_DEVICE_NUMBER_ = $002D1080;
+  // Градации точности графика проверки объёма.
+  HT_TIME_PREC_S: array[0..5] of Double = (0.1, 0.25, 0.5, 1, 5, 10);
+  HT_SIZE_PREC_MB: array[0..5] of Double = (1, 2.5, 5, 10, 50, 100);
+  HT_TIME_LABEL_RU: array[0..5] of string = ('0,1 с', '0,25 с', '0,5 с', '1 с', '5 с', '10 с');
+  HT_TIME_LABEL_EN: array[0..5] of string = ('0.1 s', '0.25 s', '0.5 s', '1 s', '5 s', '10 s');
+  HT_SIZE_LABEL_RU: array[0..5] of string = ('1 МБ', '2,5 МБ', '5 МБ', '10 МБ', '50 МБ', '100 МБ');
+  HT_SIZE_LABEL_EN: array[0..5] of string = ('1 MB', '2.5 MB', '5 MB', '10 MB', '50 MB', '100 MB');
 
 type
   TStorageDeviceNumberInfo = record
@@ -327,6 +406,106 @@ begin
   inherited Create(AOwner);
   DoubleBuffered := True;
   ControlStyle := ControlStyle + [csOpaque];
+end;
+
+constructor THtModeTab.Create(AOwner: TComponent);
+begin
+  inherited Create(AOwner);
+  BevelOuter := bvNone;
+  StyleElements := [];
+  Alignment := taCenter;
+  Cursor := crHandPoint;
+  ParentFont := False;
+  Font.Name := 'Segoe UI';
+  Font.Size := 10;
+  Font.Style := [];
+  FActive := False;
+  FActiveBg := clHighlight;
+  FActiveBorder := clHighlight;
+  FActiveText := clHighlightText;
+  FIdleBg := clBtnFace;
+  FIdleBorder := clBtnShadow;
+  FIdleText := clBtnText;
+end;
+
+procedure THtModeTab.SetActive(AValue: Boolean);
+begin
+  if FActive = AValue then
+    Exit;
+  FActive := AValue;
+  Invalidate;
+end;
+
+procedure THtModeTab.SetColors(AActiveBg, AActiveBorder, AActiveText: TColor;
+  AIdleBg, AIdleBorder, AIdleText: TColor);
+begin
+  FActiveBg := AActiveBg;
+  FActiveBorder := AActiveBorder;
+  FActiveText := AActiveText;
+  FIdleBg := AIdleBg;
+  FIdleBorder := AIdleBorder;
+  FIdleText := AIdleText;
+  Invalidate;
+end;
+
+procedure THtModeTab.Paint;
+var
+  R, TextR: TRect;
+  C: TCanvas;
+  Bg, Border, TxtColor: TColor;
+  BarH, Pad: Integer;
+begin
+  C := Canvas;
+  R := ClientRect;
+  C.Brush.Style := bsSolid;
+  if Parent is TPanel then
+    C.Brush.Color := TPanel(Parent).Color
+  else
+    C.Brush.Color := FIdleBg;
+  C.FillRect(R);
+
+  if FActive then
+  begin
+    Bg := FActiveBg;
+    Border := FActiveBorder;
+    TxtColor := FActiveText;
+  end
+  else
+  begin
+    Bg := FIdleBg;
+    Border := FIdleBorder;
+    TxtColor := FIdleText;
+  end;
+
+  C.Brush.Style := bsSolid;
+  C.Brush.Color := Bg;
+  C.Pen.Style := psSolid;
+  C.Pen.Width := 1;
+  C.Pen.Color := Border;
+  // Прямые вкладки без скругления.
+  C.Rectangle(R.Left + 1, R.Top + 1, R.Right - 1, R.Bottom - 1);
+
+  // Акцентная полоска снизу у выбранной вкладки.
+  if FActive then
+  begin
+    BarH := Max(2, R.Height div 12);
+    C.Pen.Style := psClear;
+    C.Brush.Color := FActiveBorder;
+    C.FillRect(Rect(R.Left + 2, R.Bottom - BarH - 1,
+      R.Right - 2, R.Bottom - 1));
+  end;
+
+  TextR := R;
+  Pad := Max(2, R.Height div 8);
+  Inc(TextR.Left, Pad);
+  Dec(TextR.Right, Pad);
+  C.Brush.Style := bsClear;
+  C.Pen.Style := psClear;
+  C.Font.Assign(Font);
+  C.Font.Style := [];
+  C.Font.Color := TxtColor;
+  DrawText(C.Handle, PChar(Caption), -1, TextR,
+    DT_CENTER or DT_VCENTER or DT_SINGLELINE or DT_END_ELLIPSIS or DT_NOPREFIX);
 end;
 
 procedure THtGraphView.WMEraseBkgnd(var Message: TWMEraseBkgnd);
@@ -497,6 +676,111 @@ begin
       Result := CancelRequested;
     end,
     nil);
+end;
+
+type
+  THtQuickWorker = class(TThread)
+  private
+    FFolder: string;
+    FLimitBytes: UInt64;
+    FResult: TQuickCheckResult;
+    FLock: TCriticalSection;
+    FCells: TArray<TQuickCellStatus>;
+    FPhase: TQuickCheckPhase;
+    FDone: Integer;
+    FHasProgress: Boolean;
+    FCancelFlag: Integer;
+    procedure Progress(ACellIndex: Integer; AStatus: TQuickCellStatus;
+      APhase: TQuickCheckPhase; ADone, ATotal: Integer);
+    function CancelRequested: Boolean;
+  protected
+    procedure Execute; override;
+  public
+    constructor Create(const AFolder: string; ALimitBytes: UInt64);
+    destructor Destroy; override;
+    procedure RequestCancel;
+    function TakeProgress(out ACells: TArray<TQuickCellStatus>;
+      out APhase: TQuickCheckPhase; out ADone: Integer): Boolean;
+    property TestResult: TQuickCheckResult read FResult;
+  end;
+
+constructor THtQuickWorker.Create(const AFolder: string; ALimitBytes: UInt64);
+var
+  I: Integer;
+begin
+  inherited Create(True);
+  FreeOnTerminate := False;
+  FFolder := AFolder;
+  FLimitBytes := ALimitBytes;
+  FLock := TCriticalSection.Create;
+  FCancelFlag := 0;
+  SetLength(FCells, QCHECK_CELL_COUNT);
+  for I := 0 to High(FCells) do
+    FCells[I] := qcsPending;
+  FPhase := qcpWrite;
+  FDone := 0;
+  FHasProgress := False;
+end;
+
+destructor THtQuickWorker.Destroy;
+begin
+  FLock.Free;
+  inherited;
+end;
+
+procedure THtQuickWorker.RequestCancel;
+begin
+  InterlockedExchange(FCancelFlag, 1);
+end;
+
+function THtQuickWorker.CancelRequested: Boolean;
+begin
+  Result := InterlockedCompareExchange(FCancelFlag, 0, 0) <> 0;
+end;
+
+procedure THtQuickWorker.Progress(ACellIndex: Integer;
+  AStatus: TQuickCellStatus; APhase: TQuickCheckPhase;
+  ADone, ATotal: Integer);
+begin
+  FLock.Enter;
+  try
+    if (ACellIndex >= 0) and (ACellIndex < Length(FCells)) then
+      FCells[ACellIndex] := AStatus;
+    FPhase := APhase;
+    FDone := ADone;
+    FHasProgress := True;
+  finally
+    FLock.Leave;
+  end;
+end;
+
+function THtQuickWorker.TakeProgress(out ACells: TArray<TQuickCellStatus>;
+  out APhase: TQuickCheckPhase; out ADone: Integer): Boolean;
+begin
+  FLock.Enter;
+  try
+    Result := FHasProgress;
+    ACells := FCells;
+    APhase := FPhase;
+    ADone := FDone;
+    FHasProgress := False;
+  finally
+    FLock.Leave;
+  end;
+end;
+
+procedure THtQuickWorker.Execute;
+begin
+  FResult := RunQuickCheck(FFolder, FLimitBytes,
+    procedure(ACellIndex: Integer; AStatus: TQuickCellStatus;
+      APhase: TQuickCheckPhase; ADone, ATotal: Integer)
+    begin
+      Progress(ACellIndex, AStatus, APhase, ADone, ATotal);
+    end,
+    function: Boolean
+    begin
+      Result := CancelRequested;
+    end);
 end;
 
 function GetSystemDpiValue: Integer;
@@ -1630,8 +1914,12 @@ begin
   gbHTest := TGroupBox.Create(Self);
   gbHTest.Parent := tabVolume;
   gbHTest.Align := alNone;
-  gbHTest.Height := 470;
-  gbHTest.Caption := ' Линейная запись и проверка всего объёма (аналог h2testw) ';
+  gbHTest.Height := 504;
+  gbHTest.Caption := '';
+  FHtMode := htmFull;
+  FHtPrecMode := hpmTime;
+  FHtPrecTimeIdx := 1; // 0,25 с — как было по умолчанию
+  FHtPrecSizeIdx := 1; // 2,5 МБ
 
   lblHtPath := NewLabel(gbHTest, 'Папка:', 16, 27, 9);
   edtHtPath := TEdit.Create(Self);
@@ -1645,42 +1933,100 @@ begin
   btnHtPath := NewButton(gbHTest, '…', 700, 20, 36, 28, btnHtPathClick);
   btnHtPath.Anchors := [akTop, akRight];
 
-  lblHtFree := NewLabel(gbHTest, 'Свободно: …', 16, 58, 9, False, FPal.Hint);
+  chkHtAutoDelete := TCheckBox.Create(Self);
+  chkHtAutoDelete.Parent := gbHTest;
+  chkHtAutoDelete.Left := 16;
+  chkHtAutoDelete.Top := 54;
+  chkHtAutoDelete.Width := 400;
+  chkHtAutoDelete.Height := 22;
+  chkHtAutoDelete.Caption := 'Удалять тестовые файлы после проверки автоматически';
+  chkHtAutoDelete.Checked := True;
+  chkHtAutoDelete.Anchors := [akLeft, akTop];
+  chkHtAutoDelete.ShowHint := True;
+
+  lblHtFree := NewLabel(gbHTest, 'Свободно: …', 16, 84, 9, False, FPal.Hint);
   lblHtFree.AutoSize := False;
   lblHtFree.Width := 240;
-  lblHtLimit := NewLabel(gbHTest, 'Лимит, МБ (0 — всё свободное):', 270, 58, 9, False, FPal.Hint);
+  lblHtLimit := NewLabel(gbHTest, 'Лимит, МБ (0 — всё свободное):', 270, 84, 9, False, FPal.Hint);
   edtHtLimit := TEdit.Create(Self);
   edtHtLimit.Parent := gbHTest;
   edtHtLimit.Left := 520;
-  edtHtLimit.Top := 53;
+  edtHtLimit.Top := 79;
   edtHtLimit.Width := 64;
   edtHtLimit.Text := '0';
 
-  btnHtStart := NewButton(gbHTest, 'Записать и проверить', 16, 82, 190, 34, btnHtStartClick);
-  btnHtCancel := NewButton(gbHTest, 'Отмена', 214, 82, 100, 34, btnHtCancelClick);
+  btnHtStart := NewButton(gbHTest, 'Записать и проверить', 16, 110, 190, 34, btnHtStartClick);
+  btnHtCancel := NewButton(gbHTest, 'Отмена', 214, 110, 100, 34, btnHtCancelClick);
   btnHtCancel.Enabled := False;
-  btnHtDelete := NewButton(gbHTest, 'Удалить тестовые файлы', 322, 82, 190, 34, btnHtDeleteClick);
+  btnHtDelete := NewButton(gbHTest, 'Удалить тестовые файлы', 322, 110, 190, 34, btnHtDeleteClick);
 
-  lblHtStatus := NewLabel(gbHTest, 'Готово', 0, 90, 9, False, FPal.Hint);
+  lblHtStatus := NewLabel(gbHTest, 'Готово', 0, 176, 9, False, FPal.Hint);
   lblHtStatus.AutoSize := False;
-  lblHtStatus.Width := 220;
+  lblHtStatus.WordWrap := False;
+  lblHtStatus.EllipsisPosition := epEndEllipsis;
+  lblHtStatus.Width := 200;
   lblHtStatus.Anchors := [akTop, akRight];
-  lblHtStatus.Left := 720 - 220;
+  lblHtStatus.Left := 800 - 200 - 16;
 
   pbHt := TProgressBar.Create(Self);
   pbHt.Parent := gbHTest;
   pbHt.Left := 16;
-  pbHt.Top := 122;
+  pbHt.Top := 150;
   pbHt.Width := 800;
   pbHt.Height := 16;
   pbHt.Anchors := [akLeft, akTop, akRight];
 
+  lblHtPrecision := NewLabel(gbHTest, 'Точность графика:', 16, 178, 9, False, FPal.Hint);
+  lblHtPrecision.ShowHint := True;
+  rbHtPrecTime := TRadioButton.Create(Self);
+  rbHtPrecTime.Parent := gbHTest;
+  rbHtPrecTime.Left := 156;
+  rbHtPrecTime.Top := 174;
+  rbHtPrecTime.Width := 112;
+  rbHtPrecTime.Height := 22;
+  rbHtPrecTime.Caption := 'По времени';
+  rbHtPrecTime.Checked := True;
+  rbHtPrecTime.Tag := 0;
+  rbHtPrecTime.OnClick := rbHtPrecClick;
+  rbHtPrecTime.ShowHint := True;
+  rbHtPrecSize := TRadioButton.Create(Self);
+  rbHtPrecSize.Parent := gbHTest;
+  rbHtPrecSize.Left := 274;
+  rbHtPrecSize.Top := 174;
+  rbHtPrecSize.Width := 150;
+  rbHtPrecSize.Height := 22;
+  rbHtPrecSize.Caption := 'По размеру блока';
+  rbHtPrecSize.Tag := 1;
+  rbHtPrecSize.OnClick := rbHtPrecClick;
+  rbHtPrecSize.ShowHint := True;
+  cbHtPrecision := TComboBox.Create(Self);
+  cbHtPrecision.Parent := gbHTest;
+  cbHtPrecision.Left := 434;
+  cbHtPrecision.Top := 170;
+  cbHtPrecision.Width := 110;
+  cbHtPrecision.Height := 26;
+  cbHtPrecision.Style := csDropDownList;
+  cbHtPrecision.Font.Name := 'Segoe UI';
+  cbHtPrecision.Font.Size := 9;
+  cbHtPrecision.OnChange := cbHtPrecisionChange;
+  cbHtPrecision.ShowHint := True;
+  UpdateHtPrecisionItems;
+
+  lblHtSpeedStats := NewLabel(gbHTest, '', 544, 107, 8, False, FPal.Text);
+  lblHtSpeedStats.AutoSize := False;
+  lblHtSpeedStats.WordWrap := False;
+  lblHtSpeedStats.EllipsisPosition := epEndEllipsis;
+  lblHtSpeedStats.Height := 38;
+  lblHtSpeedStats.Width := 240;
+  lblHtSpeedStats.Anchors := [akTop, akRight];
+  lblHtSpeedStats.Left := 544;
+
   pbHtGraph := TPaintBox.Create(Self);
   pbHtGraph.Parent := gbHTest;
   pbHtGraph.Left := 16;
-  pbHtGraph.Top := 146;
+  pbHtGraph.Top := 202;
   pbHtGraph.Width := 800;
-  pbHtGraph.Height := 220;
+  pbHtGraph.Height := 214;
   pbHtGraph.Anchors := [akLeft, akTop, akRight];
   pbHtGraph.Font.Name := 'Segoe UI';
   pbHtGraph.Font.Size := 8;
@@ -1704,9 +2050,9 @@ begin
   mmHtRes := TMemo.Create(Self);
   mmHtRes.Parent := gbHTest;
   mmHtRes.Left := 16;
-  mmHtRes.Top := 374;
+  mmHtRes.Top := 424;
   mmHtRes.Width := 800;
-  mmHtRes.Height := 86;
+  mmHtRes.Height := 72;
   mmHtRes.Anchors := [akLeft, akTop, akRight];
   mmHtRes.ReadOnly := True;
   mmHtRes.ScrollBars := ssVertical;
@@ -1723,6 +2069,119 @@ begin
   FHtZoomL := 0;
   FHtZoomR := 1;
 
+  // Страница быстрой проверки (аналог ValiDrive).
+  gbHQuick := TGroupBox.Create(Self);
+  gbHQuick.Parent := tabVolume;
+  gbHQuick.Align := alNone;
+  gbHQuick.Height := 504;
+  gbHQuick.Caption := '';
+  gbHQuick.Visible := False;
+
+  lblQuickPath := NewLabel(gbHQuick, 'Папка:', 16, 27, 9);
+  edtQuickPath := TEdit.Create(Self);
+  edtQuickPath.Parent := gbHQuick;
+  edtQuickPath.Left := 76;
+  edtQuickPath.Top := 22;
+  edtQuickPath.Width := 600;
+  edtQuickPath.Anchors := [akLeft, akTop, akRight];
+  edtQuickPath.Text := '';
+  edtQuickPath.OnChange := edtQuickPathChange;
+  btnQuickPath := NewButton(gbHQuick, '…', 700, 20, 36, 28, btnQuickPathClick);
+  btnQuickPath.Anchors := [akTop, akRight];
+
+  lblQuickInfo := NewLabel(gbHQuick, 'Свободно: …', 16, 60, 9, False, FPal.Hint);
+  lblQuickInfo.AutoSize := False;
+  lblQuickInfo.Width := 760;
+  lblQuickInfo.Height := 20;
+  lblQuickInfo.Anchors := [akLeft, akTop, akRight];
+  lblQuickInfo.ShowHint := True;
+
+  btnQuickStart := NewButton(gbHQuick, 'Быстрая проверка', 16, 90, 190, 34, btnQuickStartClick);
+  btnQuickCancel := NewButton(gbHQuick, 'Отмена', 214, 90, 100, 34, btnQuickCancelClick);
+  btnQuickCancel.Enabled := False;
+  lblQuickStatus := NewLabel(gbHQuick, 'Готово', 0, 98, 9, False, FPal.Hint);
+  lblQuickStatus.AutoSize := False;
+  lblQuickStatus.Width := 250;
+  lblQuickStatus.Anchors := [akTop, akRight];
+  lblQuickStatus.Left := 800 - 250;
+
+  pbQuick := TProgressBar.Create(Self);
+  pbQuick.Parent := gbHQuick;
+  pbQuick.Left := 16;
+  pbQuick.Top := 134;
+  pbQuick.Width := 800;
+  pbQuick.Height := 16;
+  pbQuick.Anchors := [akLeft, akTop, akRight];
+
+  pbQuickMap := TPaintBox.Create(Self);
+  pbQuickMap.Parent := gbHQuick;
+  pbQuickMap.Left := 16;
+  pbQuickMap.Top := 160;
+  pbQuickMap.Width := 800;
+  pbQuickMap.Height := 212;
+  pbQuickMap.Anchors := [akLeft, akTop, akRight];
+  pbQuickMap.Font.Name := 'Segoe UI';
+  pbQuickMap.Font.Size := 8;
+  pbQuickMap.OnPaint := QuickMapPaint;
+
+  mmQuickRes := TMemo.Create(Self);
+  mmQuickRes.Parent := gbHQuick;
+  mmQuickRes.Left := 16;
+  mmQuickRes.Top := 384;
+  mmQuickRes.Width := 800;
+  mmQuickRes.Height := 96;
+  mmQuickRes.Anchors := [akLeft, akTop, akRight];
+  mmQuickRes.ReadOnly := True;
+  mmQuickRes.ScrollBars := ssVertical;
+  mmQuickRes.WordWrap := True;
+  mmQuickRes.BorderStyle := bsNone;
+  mmQuickRes.Font.Name := 'Consolas';
+  mmQuickRes.Font.Size := 10;
+  mmQuickRes.TabStop := False;
+
+  FQuickTimer := TTimer.Create(Self);
+  FQuickTimer.Enabled := False;
+  FQuickTimer.Interval := 100;
+  FQuickTimer.OnTimer := QuickTimerTick;
+  FQuickResult := Default(TQuickCheckResult);
+  SetLength(FQuickCells, QCHECK_CELL_COUNT);
+
+  // Переключатель режимов на верхней границе блока (как вкладки).
+  pnlHtMode := TPanel.Create(Self);
+  pnlHtMode.Parent := tabVolume;
+  pnlHtMode.Left := 10;
+  pnlHtMode.Top := 0;
+  pnlHtMode.Width := 760;
+  pnlHtMode.Height := 24;
+  pnlHtMode.BevelOuter := bvNone;
+  pnlHtMode.StyleElements := [];
+  pnlHtMode.Color := FPal.MainBg;
+
+  segHtFull := THtModeTab.Create(Self);
+  segHtFull.Parent := pnlHtMode;
+  segHtFull.Left := 0;
+  segHtFull.Top := 0;
+  segHtFull.Width := 378;
+  segHtFull.Height := 24;
+  segHtFull.Caption := 'Линейная запись и проверка всего объёма (аналог h2testw)';
+  segHtFull.Tag := 0;
+  segHtFull.OnClick := segHtModeClick;
+
+  segHtQuick := THtModeTab.Create(Self);
+  segHtQuick.Parent := pnlHtMode;
+  segHtQuick.Left := 382;
+  segHtQuick.Top := 0;
+  segHtQuick.Width := 378;
+  segHtQuick.Height := 24;
+  segHtQuick.Caption := 'Быстрая проверка (аналог ValiDrive)';
+  segHtQuick.Tag := 1;
+  segHtQuick.OnClick := segHtModeClick;
+
+  pnlHtMode.BringToFront;
+  UpdateHtModeColors;
+
+  ShowQuickResultText;
+  UpdateQuickInfo;
   UpdateHtFreeSpace;
   UpdateHtDeleteButton;
 end;
@@ -1984,6 +2443,37 @@ begin
   begin
     lblHtStatus.StyleElements := [];
     lblHtStatus.Font.Color := FPal.Hint;
+  end;
+  if lblHtPrecision <> nil then
+  begin
+    lblHtPrecision.StyleElements := [];
+    lblHtPrecision.Font.Color := FPal.Hint;
+  end;
+  if lblHtSpeedStats <> nil then
+  begin
+    lblHtSpeedStats.StyleElements := [];
+    lblHtSpeedStats.Font.Color := FPal.Text;
+  end;
+  if pnlHtMode <> nil then
+  begin
+    UpdateHtModeColors;
+    if lblQuickPath <> nil then
+    begin
+      lblQuickPath.StyleElements := [];
+      lblQuickPath.Font.Color := FPal.Hint;
+    end;
+    if lblQuickInfo <> nil then
+    begin
+      lblQuickInfo.StyleElements := [];
+      lblQuickInfo.Font.Color := FPal.Hint;
+    end;
+    if lblQuickStatus <> nil then
+    begin
+      lblQuickStatus.StyleElements := [];
+      lblQuickStatus.Font.Color := FPal.Hint;
+    end;
+    if pbQuickMap <> nil then
+      pbQuickMap.Invalidate;
   end;
   if pbHtGraph <> nil then
     pbHtGraph.Invalidate;
@@ -2262,11 +2752,43 @@ begin
   btnSecureErase.Caption := 'Secure Erase (NVMe)…';
 
   // Проверка объёма
-  gbHTest.Caption := Localize(
-    ' Линейная запись и проверка всего объёма (аналог h2testw) ',
-    ' Sequential write and full-volume verification (h2testw-like) ');
+  gbHTest.Caption := '';
+  gbHQuick.Caption := '';
+  if segHtFull <> nil then
+    segHtFull.Caption := Localize(
+      'Линейная запись и проверка всего объёма (аналог h2testw)',
+      'Sequential write and full-volume verification (h2testw-like)');
+  if segHtQuick <> nil then
+    segHtQuick.Caption := Localize('Быстрая проверка (аналог ValiDrive)',
+      'Quick check (ValiDrive-like)');
+  UpdateHtModeColors;
+  lblQuickPath.Caption := Localize('Папка:', 'Folder:');
+  btnQuickStart.Caption := Localize('Быстрая проверка', 'Quick check');
+  btnQuickCancel.Caption := Localize('Отмена', 'Cancel');
+  if not FQuickRunning then
+    ShowQuickResultText;
+  UpdateQuickInfo;
+  if pbQuickMap <> nil then
+    pbQuickMap.Invalidate;
   lblHtPath.Caption := Localize('Папка:', 'Folder:');
   lblHtLimit.Caption := Localize('Лимит, МБ (0 — всё свободное):', 'Limit, MB (0 — all free space):');
+  chkHtAutoDelete.Caption := Localize('Удалять тестовые файлы после проверки автоматически',
+    'Delete test files automatically after verification');
+  chkHtAutoDelete.Hint := Localize(
+    'Если включено, созданные тестом файлы удаляются сразу после завершения проверки.',
+    'When enabled, files created by the test are deleted automatically after verification.');
+  lblHtPrecision.Caption := Localize('Точность графика:', 'Graph precision:');
+  rbHtPrecTime.Caption := Localize('По времени', 'By time');
+  rbHtPrecSize.Caption := Localize('По размеру блока', 'By block size');
+  lblHtPrecision.Hint := Localize(
+    'Интервал усреднения точек графика: по времени или по объёму данных (размеру блока).',
+    'Averaging interval for graph points: by time or by data volume (block size).');
+  rbHtPrecTime.Hint := lblHtPrecision.Hint;
+  rbHtPrecSize.Hint := lblHtPrecision.Hint;
+  cbHtPrecision.Hint := lblHtPrecision.Hint;
+  UpdateHtPrecisionItems;
+  UpdateHtGraphPrecision;
+  UpdateHtSpeedStatsLabel;
   btnHtStart.Caption := Localize('Записать и проверить', 'Write and verify');
   btnHtCancel.Caption := Localize('Отмена', 'Cancel');
   btnHtDelete.Caption := Localize('Удалить тестовые файлы', 'Delete test files');
@@ -2304,7 +2826,8 @@ begin
   // Если сейчас нет активной операции, пересобираем снимок текущего диска:
   // так все сохранённые тексты (SMART, Identify, Flash, паспорт USB) получают
   // формулировки на только что выбранном языке.
-  if (FSnapshot <> nil) and (not FBusy) and (not FHtRunning) and (not FUpdateBusy) and
+  if (FSnapshot <> nil) and (not FBusy) and (not FHtRunning) and (not FQuickRunning) and
+    (not FUpdateBusy) and
     (lbDrives.ItemIndex >= 0) and (lbDrives.ItemIndex <= High(FDrives)) then
   begin
     D := FDrives[lbDrives.ItemIndex];
@@ -2331,7 +2854,7 @@ begin
     UpdateAll;
     UpdateHtFreeSpace;
     UpdateHtDeleteButton;
-    if (not FBusy) and (not FHtRunning) and (not FUpdateBusy) then
+    if (not FBusy) and (not FHtRunning) and (not FQuickRunning) and (not FUpdateBusy) then
       sbStatus.SimpleText := Localize('Выбран накопитель: ', 'Selected drive: ') +
         FSnapshot.Info.Model;
   end
@@ -2351,7 +2874,7 @@ begin
     else
       lblEraseInfo.Caption := Localize('Требуются права администратора',
         'Administrator rights are required');
-    if (not FBusy) and (not FHtRunning) and (not FUpdateBusy) then
+    if (not FBusy) and (not FHtRunning) and (not FQuickRunning) and (not FUpdateBusy) then
       sbStatus.SimpleText := Localize('Готово', 'Ready');
   end;
   if pbHtGraph <> nil then
@@ -2408,6 +2931,15 @@ begin
       TH2TestWorker(FHtWorker).RequestCancel;
     FHtWorker.WaitFor;
     FreeAndNil(FHtWorker);
+  end;
+  if FQuickTimer <> nil then
+    FQuickTimer.Enabled := False;
+  if FQuickWorker <> nil then
+  begin
+    if FQuickWorker is THtQuickWorker then
+      THtQuickWorker(FQuickWorker).RequestCancel;
+    FQuickWorker.WaitFor;
+    FreeAndNil(FQuickWorker);
   end;
   if FUpdateThread <> nil then
   begin
@@ -2701,13 +3233,42 @@ begin
     sbTools.VertScrollBar.Visible := ToolsY > sbTools.ClientHeight;
   end;
 
-  // Отдельная вкладка «Проверка объёма».
+  // Отдельные страницы «Проверка объёма»: полная и быстрая.
   if (tabVolume <> nil) and (gbHTest <> nil) then
   begin
     gbHTest.Left := PX(4);
     gbHTest.Top := PX(4);
     gbHTest.Width := Max(PX(300), tabVolume.ClientWidth - PX(8));
-    gbHTest.Height := PX(470);
+    gbHTest.Height := PX(504);
+    if gbHQuick <> nil then
+    begin
+      gbHQuick.Left := gbHTest.Left;
+      gbHQuick.Top := gbHTest.Top;
+      gbHQuick.Width := gbHTest.Width;
+      gbHQuick.Height := gbHTest.Height;
+    end;
+    if pnlHtMode <> nil then
+    begin
+      pnlHtMode.Left := gbHTest.Left + PX(8);
+      pnlHtMode.Top := 0;
+      pnlHtMode.Width := Max(PX(200), gbHTest.Width - PX(16));
+      pnlHtMode.Height := PX(24);
+      if segHtFull <> nil then
+      begin
+        segHtFull.Left := 0;
+        segHtFull.Top := 0;
+        segHtFull.Height := pnlHtMode.ClientHeight;
+        segHtFull.Width := (pnlHtMode.ClientWidth - PX(4)) div 2;
+      end;
+      if segHtQuick <> nil then
+      begin
+        segHtQuick.Left := segHtFull.Width + PX(4);
+        segHtQuick.Top := 0;
+        segHtQuick.Height := pnlHtMode.ClientHeight;
+        segHtQuick.Width := pnlHtMode.ClientWidth - segHtQuick.Left;
+      end;
+      pnlHtMode.BringToFront;
+    end;
   end;
 
   gbHmb.Width := pnlToolsTop.ClientWidth - gbHmb.Left - PX(2);
@@ -2728,7 +3289,25 @@ begin
   lblHtStatus.Left := gbHTest.ClientWidth - lblHtStatus.Width - PX(16);
   pbHt.Width := gbHTest.ClientWidth - PX(32);
   pbHtGraph.Width := gbHTest.ClientWidth - PX(32);
+  // Счётчики скорости стоят справа от кнопок: ширина расширяется до 300,
+  // но на узком окне не заходит на кнопки (остаётся зазор не меньше 8).
+  lblHtSpeedStats.Width := PX(300);
+  if lblHtSpeedStats.Width > gbHTest.ClientWidth - (btnHtDelete.Left + btnHtDelete.Width) - PX(24) then
+    lblHtSpeedStats.Width := Max(PX(100), gbHTest.ClientWidth - (btnHtDelete.Left + btnHtDelete.Width) - PX(24));
+  lblHtSpeedStats.Left := gbHTest.ClientWidth - lblHtSpeedStats.Width - PX(16);
   mmHtRes.Width := gbHTest.ClientWidth - PX(32);
+
+  // Быстрая проверка: элементы подстраиваются под ширину блока.
+  if gbHQuick <> nil then
+  begin
+    btnQuickPath.Left := gbHQuick.ClientWidth - btnQuickPath.Width - PX(16);
+    edtQuickPath.Width := btnQuickPath.Left - edtQuickPath.Left - PX(8);
+    lblQuickInfo.Width := gbHQuick.ClientWidth - PX(32);
+    lblQuickStatus.Left := gbHQuick.ClientWidth - lblQuickStatus.Width - PX(16);
+    pbQuick.Width := gbHQuick.ClientWidth - PX(32);
+    pbQuickMap.Width := gbHQuick.ClientWidth - PX(32);
+    mmQuickRes.Width := gbHQuick.ClientWidth - PX(32);
+  end;
 
   lblDanger.Width := gbDanger.ClientWidth - PX(32);
   mmReportPreview.Width := tabReport.ClientWidth - PX(32);
@@ -2955,7 +3534,7 @@ procedure TMainForm.ApplySelectedDrivePaths;
 var
   Root, Folder: string;
 begin
-  if (edtPath = nil) or (edtHtPath = nil) then
+  if (edtPath = nil) or (edtHtPath = nil) or (edtQuickPath = nil) then
     Exit;
   Root := '';
   if FSnapshot <> nil then
@@ -2972,6 +3551,7 @@ begin
       Folder := Root;
     edtPath.Text := Folder;
     edtHtPath.Text := Folder;
+    edtQuickPath.Text := Folder;
     if (lblHtStatus <> nil) and
       ((lblHtStatus.Caption = 'Нет доступного тома') or
        (lblHtStatus.Caption = 'No accessible volume')) then
@@ -2982,11 +3562,15 @@ begin
     // У выбранного диска нет смонтированного тома с буквой — не подменяем путь чужим диском.
     edtPath.Text := '';
     edtHtPath.Text := '';
+    edtQuickPath.Text := '';
     if lblHtStatus <> nil then
       lblHtStatus.Caption := Localize('Нет доступного тома', 'No accessible volume');
+    if lblQuickStatus <> nil then
+      lblQuickStatus.Caption := Localize('Нет доступного тома', 'No accessible volume');
   end;
   UpdateHtFreeSpace;
   UpdateHtDeleteButton;
+  UpdateQuickInfo;
 end;
 
 procedure TMainForm.SelectDrive(AItemIndex: Integer);
@@ -4165,8 +4749,33 @@ begin
   end;
 end;
 
+procedure TMainForm.ResetHtFullResult;
+begin
+  if FHtRunning then
+    Exit;
+  SetLength(FHtSamples, 0);
+  FHtTotalBytes := 0;
+  FHtZoomL := 0;
+  FHtZoomR := 1;
+  FHtPanning := False;
+  if pbHt <> nil then
+    pbHt.Position := 0;
+  if lblHtStatus <> nil then
+    lblHtStatus.Caption := Localize('Готово', 'Ready');
+  if mmHtRes <> nil then
+    mmHtRes.Text := '';
+  UpdateHtSpeedStatsLabel;
+  if pbHtGraph <> nil then
+    pbHtGraph.Invalidate;
+  if FHtFullGraph <> nil then
+    FHtFullGraph.Invalidate;
+end;
+
 procedure TMainForm.edtHtPathChange(Sender: TObject);
 begin
+  // При смене папки или накопителя старый график полного теста неактуален.
+  if not FHtRunning then
+    ResetHtFullResult;
   UpdateHtFreeSpace;
   UpdateHtDeleteButton;
 end;
@@ -4189,6 +4798,633 @@ begin
   finally
     Dlg.Free;
   end;
+end;
+
+function BlendColor(C1, C2: TColor; Pct: Integer): TColor;
+var
+  R1, G1, B1, R2, G2, B2: Integer;
+begin
+  if Pct < 0 then Pct := 0;
+  if Pct > 100 then Pct := 100;
+  R1 := GetRValue(C1); G1 := GetGValue(C1); B1 := GetBValue(C1);
+  R2 := GetRValue(C2); G2 := GetGValue(C2); B2 := GetBValue(C2);
+  Result := RGB(
+    (R1 * Pct + R2 * (100 - Pct)) div 100,
+    (G1 * Pct + G2 * (100 - Pct)) div 100,
+    (B1 * Pct + B2 * (100 - Pct)) div 100);
+end;
+
+procedure TMainForm.UpdateHtModeColors;
+var
+  ActiveBg, ActiveBorder, ActiveText, IdleBg, IdleBorder, IdleText: TColor;
+begin
+  if pnlHtMode = nil then
+    Exit;
+  pnlHtMode.Color := FPal.MainBg;
+
+  // Мягкая подложка активной вкладки + акцентная рамка/полоса.
+  ActiveBg := BlendColor(FPal.Accent, FPal.MainBg, 26);
+  ActiveBorder := FPal.Accent;
+  ActiveText := FPal.Text;
+  IdleBg := BlendColor(FPal.SegBg, FPal.MainBg, 72);
+  IdleBorder := BlendColor(FPal.SegBg, FPal.MainBg, 45);
+  IdleText := FPal.SegText;
+
+  if segHtFull <> nil then
+  begin
+    segHtFull.SetColors(ActiveBg, ActiveBorder, ActiveText, IdleBg, IdleBorder, IdleText);
+    segHtFull.Active := FHtMode = htmFull;
+  end;
+  if segHtQuick <> nil then
+  begin
+    segHtQuick.SetColors(ActiveBg, ActiveBorder, ActiveText, IdleBg, IdleBorder, IdleText);
+    segHtQuick.Active := FHtMode = htmQuick;
+  end;
+  pnlHtMode.BringToFront;
+end;
+
+procedure TMainForm.segHtModeClick(Sender: TObject);
+var
+  NewMode: THtTestMode;
+begin
+  if TComponent(Sender).Tag = 1 then
+    NewMode := htmQuick
+  else
+    NewMode := htmFull;
+  if NewMode = FHtMode then
+    Exit;
+  FHtMode := NewMode;
+  gbHTest.Visible := FHtMode = htmFull;
+  gbHQuick.Visible := FHtMode = htmQuick;
+  UpdateHtModeColors;
+  if FHtMode = htmQuick then
+  begin
+    UpdateQuickInfo;
+    pbQuickMap.Invalidate;
+  end
+  else
+  begin
+    UpdateHtFreeSpace;
+    pbHtGraph.Invalidate;
+  end;
+end;
+
+procedure TMainForm.UpdateQuickInfo;
+var
+  Err, Txt: string;
+  FreeBytes, PlanBytes: UInt64;
+  BlockSize: Cardinal;
+begin
+  if (lblQuickInfo = nil) or (edtQuickPath = nil) then
+    Exit;
+  if H2TestGetFreeBytes(Trim(edtQuickPath.Text), FreeBytes, Err) then
+  begin
+    PlanBytes := QuickCheckPlanBytes(FreeBytes, 0);
+    BlockSize := QuickCheckBlockSize(PlanBytes);
+    if PlanBytes >= UInt64(QCHECK_CELL_COUNT) * BlockSize then
+      Txt := Format(Localize(
+        'Свободно: %s · будет проверено: %s · %d участков по %d КБ · временные файлы удаляются автоматически',
+        'Free: %s · to check: %s · %d samples of %d KB · temporary files deleted automatically'),
+        [FormatBytes(Int64(FreeBytes)), FormatBytes(Int64(PlanBytes)),
+         QCHECK_CELL_COUNT, BlockSize div 1024])
+    else
+      Txt := Localize('Свободно: ', 'Free: ') + FormatBytes(Int64(FreeBytes)) +
+        Localize(' · недостаточно места для быстрой проверки',
+          ' · not enough space for the quick check');
+    lblQuickInfo.Caption := Txt;
+    lblQuickInfo.Hint := Txt;
+  end
+  else
+  begin
+    lblQuickInfo.Caption := Localize('Свободно: —', 'Free: —');
+    lblQuickInfo.Hint := Err;
+  end;
+end;
+
+procedure TMainForm.edtQuickPathChange(Sender: TObject);
+begin
+  // При смене папки или накопителя старая карта и результат больше не актуальны.
+  if not FQuickRunning then
+    ResetQuickResult;
+  UpdateQuickInfo;
+end;
+
+procedure TMainForm.btnQuickPathClick(Sender: TObject);
+var
+  Dlg: TFileOpenDialog;
+begin
+  Dlg := TFileOpenDialog.Create(Self);
+  try
+    Dlg.Options := [fdoPickFolders, fdoPathMustExist, fdoForceFileSystem];
+    Dlg.Title := Localize('Выберите папку для быстрой проверки (аналог ValiDrive)',
+      'Select a folder for the quick check (ValiDrive-like)');
+    if Dlg.Execute then
+    begin
+      edtQuickPath.Text := Dlg.FileName;
+      UpdateQuickInfo;
+    end;
+  finally
+    Dlg.Free;
+  end;
+end;
+
+procedure TMainForm.QuickMapPaint(Sender: TObject);
+var
+  PB: TPaintBox;
+  C: TCanvas;
+  W, H, Pad, LegendH, GridL, GridT, GridR, GridB: Integer;
+  CellW, CellH, UsedW, UsedH, X0, Y0, Col, Row, Idx, X, Y: Integer;
+  Sw, LegendTop, LegendX, LegendY: Integer;
+  St: TQuickCellStatus;
+  Txt: string;
+  I: Integer;
+
+  function StatusColor(AStatus: TQuickCellStatus): TColor;
+  begin
+    case AStatus of
+      qcsValidated: Result := RGB(46, 160, 90);
+      qcsReadError: Result := RGB(0, 120, 215);
+      qcsWriteError: Result := RGB(230, 180, 40);
+      qcsNoStorage: Result := RGB(215, 60, 50);
+    else
+      Result := FPal.SegBg;
+    end;
+  end;
+
+  function StatusText(AStatus: TQuickCellStatus): string;
+  begin
+    case AStatus of
+      qcsValidated: Result := Localize('Проверено', 'Validated');
+      qcsReadError: Result := Localize('Ошибка чтения', 'Read error');
+      qcsWriteError: Result := Localize('Ошибка записи', 'Write error');
+      qcsNoStorage: Result := Localize('Нет хранения', 'No storage');
+    else
+      Result := Localize('Ожидание', 'Pending');
+    end;
+  end;
+
+const
+  LegendOrder: array[0..4] of TQuickCellStatus =
+    (qcsValidated, qcsReadError, qcsWriteError, qcsNoStorage, qcsPending);
+
+begin
+  PB := Sender as TPaintBox;
+  C := PB.Canvas;
+  W := PB.ClientWidth;
+  H := PB.ClientHeight;
+  C.Brush.Style := bsSolid;
+  C.Brush.Color := FPal.MainBg;
+  C.FillRect(Rect(0, 0, W, H));
+  C.Pen.Style := psSolid;
+  C.Pen.Width := 1;
+  C.Pen.Color := FPal.SectionTitle;
+  C.Brush.Style := bsClear;
+  C.Rectangle(0, 0, W, H);
+
+  Pad := Max(1, Round(8 * FScale));
+  LegendH := Max(14, Round(22 * FScale));
+  GridL := Pad;
+  GridT := Pad;
+  GridR := W - Pad;
+  GridB := H - Pad - LegendH;
+  if (GridR <= GridL + 4) or (GridB <= GridT + 4) then
+    Exit;
+
+  CellW := Max(2, (GridR - GridL) div QCHECK_COLS);
+  CellH := Max(2, (GridB - GridT) div QCHECK_ROWS);
+  UsedW := CellW * QCHECK_COLS;
+  UsedH := CellH * QCHECK_ROWS;
+  X0 := GridL + (GridR - GridL - UsedW) div 2;
+  Y0 := GridT + (GridB - GridT - UsedH) div 2;
+
+  for Row := 0 to QCHECK_ROWS - 1 do
+    for Col := 0 to QCHECK_COLS - 1 do
+    begin
+      Idx := Row * QCHECK_COLS + Col;
+      if Idx < Length(FQuickCells) then
+        St := FQuickCells[Idx]
+      else
+        St := qcsPending;
+      X := X0 + Col * CellW;
+      Y := Y0 + Row * CellH;
+      C.Brush.Style := bsSolid;
+      C.Brush.Color := StatusColor(St);
+      C.FillRect(Rect(X, Y, X + Max(1, CellW - 1), Y + Max(1, CellH - 1)));
+    end;
+
+  // Условные обозначения под картой.
+  C.Font.Name := 'Segoe UI';
+  C.Font.Style := [];
+  C.Font.Size := Max(1, Round(8 * FScale));
+  C.Font.Color := FPal.Hint;
+  C.Brush.Style := bsClear;
+  Sw := Max(6, Round(10 * FScale));
+  LegendTop := GridB + Max(1, Round(4 * FScale));
+  LegendX := GridL;
+  for I := 0 to High(LegendOrder) do
+  begin
+    Txt := StatusText(LegendOrder[I]);
+    C.Brush.Style := bsSolid;
+    C.Brush.Color := StatusColor(LegendOrder[I]);
+    LegendY := LegendTop + Max(0, (C.TextHeight('Ag') - Sw) div 2);
+    C.FillRect(Rect(LegendX, LegendY, LegendX + Sw, LegendY + Sw));
+    C.Brush.Style := bsClear;
+    C.Font.Color := FPal.Hint;
+    C.TextOut(LegendX + Sw + Max(2, Round(4 * FScale)), LegendTop, Txt);
+    Inc(LegendX, Sw + Max(2, Round(4 * FScale)) + C.TextWidth(Txt) + Max(6, Round(12 * FScale)));
+  end;
+end;
+
+procedure TMainForm.UpdateQuickFromWorker;
+var
+  Worker: THtQuickWorker;
+  Cells: TArray<TQuickCellStatus>;
+  Phase: TQuickCheckPhase;
+  Done, Pct: Integer;
+begin
+  if (FQuickWorker = nil) or not (FQuickWorker is THtQuickWorker) then
+    Exit;
+  Worker := THtQuickWorker(FQuickWorker);
+  if Worker.TakeProgress(Cells, Phase, Done) then
+  begin
+    FQuickCells := Cells;
+    FQuickPhase := Phase;
+    FQuickDone := Done;
+    if Phase = qcpWrite then
+    begin
+      Pct := Min(50, (Done * 50) div QCHECK_CELL_COUNT);
+      lblQuickStatus.Caption := Format(Localize('Запись: %d из %d',
+        'Writing: %d of %d'), [Min(Done, QCHECK_CELL_COUNT), QCHECK_CELL_COUNT]);
+    end
+    else if Phase = qcpRead then
+    begin
+      Pct := 50 + Min(50, (Done * 50) div QCHECK_CELL_COUNT);
+      lblQuickStatus.Caption := Format(Localize('Чтение: %d из %d',
+        'Reading: %d of %d'), [Min(Done, QCHECK_CELL_COUNT), QCHECK_CELL_COUNT]);
+    end
+    else
+    begin
+      Pct := 100;
+      lblQuickStatus.Caption := Localize('Удаление файлов…', 'Deleting files…');
+    end;
+    pbQuick.Position := Pct;
+    if pbQuickMap <> nil then
+      pbQuickMap.Invalidate;
+  end;
+end;
+
+procedure TMainForm.QuickTimerTick(Sender: TObject);
+begin
+  if FQuickWorker = nil then
+  begin
+    FQuickTimer.Enabled := False;
+    Exit;
+  end;
+  UpdateQuickFromWorker;
+  if FQuickWorker.Finished then
+    FinishQuickTest;
+end;
+
+procedure TMainForm.ResetQuickResult;
+var
+  I: Integer;
+begin
+  if FQuickRunning then
+    Exit;
+  FQuickResult := Default(TQuickCheckResult);
+  SetLength(FQuickCells, QCHECK_CELL_COUNT);
+  for I := 0 to QCHECK_CELL_COUNT - 1 do
+    FQuickCells[I] := qcsPending;
+  FQuickPhase := qcpWrite;
+  FQuickDone := 0;
+  if pbQuick <> nil then
+    pbQuick.Position := 0;
+  if pbQuickMap <> nil then
+    pbQuickMap.Invalidate;
+  ShowQuickResultText;
+end;
+
+procedure TMainForm.ShowQuickResultText;
+var
+  Txt, DelNote: string;
+begin
+  if mmQuickRes = nil then
+    Exit;
+  if Length(FQuickResult.Cells) = 0 then
+  begin
+    mmQuickRes.Text := Localize(
+      'Быстрая проверка (аналог ValiDrive) записывает случайные данные в 576 равномерно распределённых участков в пределах свободного места, проверяет их чтение и автоматически удаляет созданные файлы. Существующие данные не затрагиваются.',
+      'The quick check (ValiDrive-like) writes random data to 576 evenly spaced samples within free space, verifies them by reading back and automatically deletes the created files. Existing data is not touched.');
+    if (lblQuickStatus <> nil) and (not FQuickRunning) then
+      lblQuickStatus.Caption := Localize('Готово', 'Ready');
+    Exit;
+  end;
+
+  if FQuickResult.DeleteError <> '' then
+    DelNote := Localize('Не удалось удалить временные файлы: ',
+      'Failed to delete temporary files: ') + FQuickResult.DeleteError
+  else
+    DelNote := Format(Localize('Временные файлы удалены автоматически: %d.',
+      'Temporary files deleted automatically: %d.'), [FQuickResult.FilesDeleted]);
+
+  if FQuickResult.Cancelled then
+  begin
+    lblQuickStatus.Caption := Localize('Отменено', 'Cancelled');
+    Txt := Format(Localize('Проверка отменена. Подтверждено участков: %d из %d.',
+      'Quick check cancelled. Validated samples: %d of %d.'),
+      [FQuickResult.ValidatedCount, QCHECK_CELL_COUNT]) + sLineBreak + DelNote;
+  end
+  else if FQuickResult.ErrorMessage <> '' then
+  begin
+    lblQuickStatus.Caption := Localize('Ошибка', 'Error');
+    Txt := Localize('Ошибка: ', 'Error: ') + FQuickResult.ErrorMessage +
+      sLineBreak + DelNote;
+  end
+  else if FQuickResult.ValidatedCount = QCHECK_CELL_COUNT then
+  begin
+    lblQuickStatus.Caption := Localize('Проверка пройдена', 'Check passed');
+    Txt := Format(Localize(
+      'OK: проверено %d из %d участков по %d КБ. Хранение подтверждено во всех проверенных местах. Время: %.1f с.',
+      'OK: validated %d of %d samples of %d KB. Storage confirmed at every tested location. Time: %.1f s.'),
+      [FQuickResult.ValidatedCount, QCHECK_CELL_COUNT,
+       FQuickResult.BlockSize div 1024, FQuickResult.ElapsedSec]) +
+      sLineBreak + DelNote;
+  end
+  else
+  begin
+    lblQuickStatus.Caption := Localize('Есть проблемы', 'Problems found');
+    Txt := Format(Localize(
+      'Внимание: подтверждено %d из %d участков; ошибок чтения: %d, ошибок записи: %d, без хранения: %d. Время: %.1f с.',
+      'Warning: validated %d of %d samples; read errors: %d, write errors: %d, no storage: %d. Time: %.1f s.'),
+      [FQuickResult.ValidatedCount, QCHECK_CELL_COUNT, FQuickResult.ReadErrorCount,
+       FQuickResult.WriteErrorCount, FQuickResult.NoStorageCount, FQuickResult.ElapsedSec]) +
+      sLineBreak + DelNote;
+  end;
+  mmQuickRes.Text := Txt;
+end;
+
+procedure TMainForm.FinishQuickTest;
+var
+  Worker: THtQuickWorker;
+  I: Integer;
+begin
+  if FQuickWorker = nil then
+    Exit;
+  FQuickTimer.Enabled := False;
+  Worker := THtQuickWorker(FQuickWorker);
+  UpdateQuickFromWorker;
+  Worker.WaitFor;
+  FQuickResult := Worker.TestResult;
+  FQuickWorker := nil;
+  Worker.Free;
+
+  FQuickRunning := False;
+  pbQuick.Position := 100;
+  btnQuickStart.Enabled := True;
+  btnQuickCancel.Enabled := False;
+  btnQuickPath.Enabled := True;
+  edtQuickPath.Enabled := True;
+  btnHtStart.Enabled := True;
+  btnHtPath.Enabled := True;
+  edtHtPath.Enabled := True;
+  edtHtLimit.Enabled := True;
+  chkHtAutoDelete.Enabled := True;
+  btnBenchStart.Enabled := True;
+  btnRefresh.Enabled := True;
+  btnFullScan.Enabled := True;
+  lbDrives.Enabled := True;
+  UpdateHtDeleteButton;
+
+  if Length(FQuickResult.Cells) = QCHECK_CELL_COUNT then
+    FQuickCells := FQuickResult.Cells
+  else
+  begin
+    SetLength(FQuickCells, QCHECK_CELL_COUNT);
+    for I := 0 to QCHECK_CELL_COUNT - 1 do
+      FQuickCells[I] := qcsPending;
+  end;
+  pbQuickMap.Invalidate;
+  ShowQuickResultText;
+  UpdateQuickInfo;
+end;
+
+procedure TMainForm.btnQuickStartClick(Sender: TObject);
+var
+  Folder, Err, Msg: string;
+  FreeBytes, PlanBytes: UInt64;
+  BlockSize: Cardinal;
+  I: Integer;
+begin
+  if FQuickRunning or FHtRunning then
+    Exit;
+  Folder := Trim(edtQuickPath.Text);
+  if Folder = '' then
+  begin
+    MessageDlg(Localize('Укажите папку для быстрой проверки на выбранном накопителе.',
+      'Specify a folder for the quick check on the selected drive.'),
+      mtWarning, [mbOK], 0);
+    Exit;
+  end;
+  if not H2TestGetFreeBytes(Folder, FreeBytes, Err) then
+  begin
+    MessageDlg(Localize('Быстрая проверка: ', 'Quick check: ') + Err, mtWarning, [mbOK], 0);
+    Exit;
+  end;
+  PlanBytes := QuickCheckPlanBytes(FreeBytes, 0);
+  BlockSize := QuickCheckBlockSize(PlanBytes);
+  if (PlanBytes < UInt64(QCHECK_CELL_COUNT) * BlockSize) or
+    (BlockSize < QCHECK_MIN_BLOCK_SIZE) then
+  begin
+    MessageDlg(Localize('Недостаточно свободного места для быстрой проверки.',
+      'Not enough free space for the quick check.'), mtWarning, [mbOK], 0);
+    Exit;
+  end;
+
+  Msg := Format(Localize(
+    'Быстрая проверка (аналог ValiDrive) проверит %d равномерно распределённых участков по %d КБ в пределах свободного места (%s).' + sLineBreak +
+    'Папка: %s' + sLineBreak + sLineBreak +
+    'Временные файлы будут созданы и автоматически удалены после проверки. Существующие данные не затрагиваются.' + sLineBreak +
+    'Антивирусы, Защитник Windows, индексация и другие фоновые программы могут влиять на результаты.' + sLineBreak + sLineBreak +
+    'Продолжить?',
+    'The quick check (ValiDrive-like) will test %d evenly spaced samples of %d KB across free space (%s).' + sLineBreak +
+    'Folder: %s' + sLineBreak + sLineBreak +
+    'Temporary files will be created and automatically deleted after the check. Existing data is not touched.' + sLineBreak +
+    'Antivirus, Windows Defender, indexing and other background programs can affect the results.' + sLineBreak + sLineBreak +
+    'Continue?'),
+    [QCHECK_CELL_COUNT, BlockSize div 1024, FormatBytes(Int64(PlanBytes)), Folder]);
+  if MessageBox(Handle, PChar(Msg),
+    PChar(Localize('Быстрая проверка', 'Quick check')),
+    MB_YESNO or MB_ICONWARNING or MB_DEFBUTTON2) <> IDYES then
+    Exit;
+
+  FQuickResult := Default(TQuickCheckResult);
+  SetLength(FQuickCells, QCHECK_CELL_COUNT);
+  for I := 0 to QCHECK_CELL_COUNT - 1 do
+    FQuickCells[I] := qcsPending;
+  FQuickPhase := qcpWrite;
+  FQuickDone := 0;
+  FQuickRunning := True;
+  pbQuick.Position := 0;
+  pbQuickMap.Invalidate;
+  mmQuickRes.Text := '';
+  lblQuickStatus.Caption := Localize('Подготовка…', 'Preparing…');
+
+  btnQuickStart.Enabled := False;
+  btnQuickCancel.Enabled := True;
+  btnQuickPath.Enabled := False;
+  edtQuickPath.Enabled := False;
+  btnHtStart.Enabled := False;
+  btnHtPath.Enabled := False;
+  edtHtPath.Enabled := False;
+  edtHtLimit.Enabled := False;
+  chkHtAutoDelete.Enabled := False;
+  btnHtDelete.Enabled := False;
+  btnBenchStart.Enabled := False;
+  btnRefresh.Enabled := False;
+  btnFullScan.Enabled := False;
+  lbDrives.Enabled := False;
+
+  FQuickWorker := THtQuickWorker.Create(Folder, 0);
+  THtQuickWorker(FQuickWorker).Start;
+  FQuickTimer.Enabled := True;
+end;
+
+procedure TMainForm.btnQuickCancelClick(Sender: TObject);
+begin
+  if (FQuickWorker <> nil) and (FQuickWorker is THtQuickWorker) then
+    THtQuickWorker(FQuickWorker).RequestCancel;
+  lblQuickStatus.Caption := Localize('Отмена…', 'Cancelling…');
+end;
+
+procedure TMainForm.UpdateHtPrecisionItems;
+var
+  Idx, I: Integer;
+begin
+  if cbHtPrecision = nil then
+    Exit;
+  FHtUpdatingPrec := True;
+  try
+    cbHtPrecision.Items.BeginUpdate;
+    try
+      cbHtPrecision.Items.Clear;
+      if FHtPrecMode = hpmTime then
+      begin
+        Idx := EnsureRange(FHtPrecTimeIdx, 0, High(HT_TIME_PREC_S));
+        for I := 0 to High(HT_TIME_PREC_S) do
+          cbHtPrecision.Items.Add(Localize(HT_TIME_LABEL_RU[I], HT_TIME_LABEL_EN[I]));
+      end
+      else
+      begin
+        Idx := EnsureRange(FHtPrecSizeIdx, 0, High(HT_SIZE_PREC_MB));
+        for I := 0 to High(HT_SIZE_PREC_MB) do
+          cbHtPrecision.Items.Add(Localize(HT_SIZE_LABEL_RU[I], HT_SIZE_LABEL_EN[I]));
+      end;
+    finally
+      cbHtPrecision.Items.EndUpdate;
+    end;
+    cbHtPrecision.ItemIndex := Idx;
+  finally
+    FHtUpdatingPrec := False;
+  end;
+end;
+
+procedure TMainForm.UpdateHtGraphPrecision;
+begin
+  if pbHtGraph <> nil then
+    pbHtGraph.Invalidate;
+  if FHtFullGraph <> nil then
+    FHtFullGraph.Invalidate;
+end;
+
+function TMainForm.CalcHtSpeedStats(APhase: TH2TestPhase;
+  out AAvg, AMin, AMax: Double): Boolean;
+var
+  I: Integer;
+  LastDone: UInt64;
+  LastElapsed: Double;
+begin
+  Result := False;
+  AAvg := 0;
+  AMin := 0;
+  AMax := 0;
+  LastDone := 0;
+  LastElapsed := 0;
+  for I := 0 to High(FHtSamples) do
+    if FHtSamples[I].Phase = APhase then
+    begin
+      if not Result then
+      begin
+        AMin := FHtSamples[I].SpeedMBps;
+        AMax := FHtSamples[I].SpeedMBps;
+        Result := True;
+      end
+      else
+      begin
+        if FHtSamples[I].SpeedMBps < AMin then
+          AMin := FHtSamples[I].SpeedMBps;
+        if FHtSamples[I].SpeedMBps > AMax then
+          AMax := FHtSamples[I].SpeedMBps;
+      end;
+      LastDone := FHtSamples[I].DoneBytes;
+      LastElapsed := FHtSamples[I].ElapsedSec;
+    end;
+  if Result and (LastDone > 0) and (LastElapsed > 0) then
+    AAvg := (LastDone / 1e6) / LastElapsed;
+end;
+
+procedure TMainForm.UpdateHtSpeedStatsLabel;
+var
+  Avg, MinV, MaxV: Double;
+  PartWrite, PartRead: string;
+
+  function Part(APhase: TH2TestPhase; const ATitle: string): string;
+  begin
+    if CalcHtSpeedStats(APhase, Avg, MinV, MaxV) then
+      Result := Format(Localize('%s: ср %.1f · мин %.1f · макс %.1f МБ/с',
+        '%s: avg %.1f · min %.1f · max %.1f MB/s'), [ATitle, Avg, MinV, MaxV])
+    else
+      Result := ATitle + ': —';
+  end;
+
+begin
+  if (lblHtSpeedStats = nil) and (FHtFullStats = nil) then
+    Exit;
+  PartWrite := Part(htpWrite, Localize('Запись', 'Write'));
+  PartRead := Part(htpVerify, Localize('Чтение', 'Read'));
+  if lblHtSpeedStats <> nil then
+  begin
+    lblHtSpeedStats.Caption := PartWrite + sLineBreak + PartRead;
+    lblHtSpeedStats.Hint := PartWrite + '    ' + PartRead;
+  end;
+  if FHtFullStats <> nil then
+    FHtFullStats.Caption := PartWrite + '    ' + PartRead;
+end;
+
+procedure TMainForm.rbHtPrecClick(Sender: TObject);
+var
+  NewMode: THtPrecisionMode;
+begin
+  if rbHtPrecSize.Checked then
+    NewMode := hpmBytes
+  else
+    NewMode := hpmTime;
+  if NewMode <> FHtPrecMode then
+  begin
+    FHtPrecMode := NewMode;
+    UpdateHtPrecisionItems;
+  end;
+  UpdateHtGraphPrecision;
+end;
+
+procedure TMainForm.cbHtPrecisionChange(Sender: TObject);
+begin
+  if FHtUpdatingPrec or (cbHtPrecision = nil) or (cbHtPrecision.ItemIndex < 0) then
+    Exit;
+  if FHtPrecMode = hpmTime then
+    FHtPrecTimeIdx := cbHtPrecision.ItemIndex
+  else
+    FHtPrecSizeIdx := cbHtPrecision.ItemIndex;
+  UpdateHtGraphPrecision;
 end;
 
 procedure TMainForm.AddHtSample(const ASample: TH2TestSample);
@@ -4215,6 +5451,8 @@ begin
   Worker := TH2TestWorker(FHtWorker);
   HasProgress := Worker.TakeProgress(Phase, DoneBytes, TotalBytes, ElapsedSec,
     SpeedMBps, Samples);
+  if TotalBytes > 0 then
+    FHtTotalBytes := TotalBytes;
   for I := 0 to High(Samples) do
     AddHtSample(Samples[I]);
   if HasProgress then
@@ -4237,7 +5475,12 @@ begin
     end;
   end;
   if Length(Samples) > 0 then
+  begin
     pbHtGraph.Invalidate;
+    if FHtFullGraph <> nil then
+      FHtFullGraph.Invalidate;
+    UpdateHtSpeedStatsLabel;
+  end;
 end;
 
 procedure TMainForm.HtTimerTick(Sender: TObject);
@@ -4256,7 +5499,10 @@ procedure TMainForm.FinishHtTest;
 var
   Worker: TH2TestWorker;
   Res: TH2TestResult;
-  I: Integer;
+  I, Deleted: Integer;
+  DelErr, FilesNote, BaseText: string;
+  AutoDeleteActive, HaveW, HaveR: Boolean;
+  MinW, MaxW, MinR, MaxR, TmpAvg: Double;
 begin
   if FHtWorker = nil then
     Exit;
@@ -4275,23 +5521,51 @@ begin
   btnHtPath.Enabled := True;
   edtHtPath.Enabled := True;
   edtHtLimit.Enabled := True;
+  chkHtAutoDelete.Enabled := True;
   btnRefresh.Enabled := True;
   btnFullScan.Enabled := True;
   lbDrives.Enabled := True;
+  btnQuickStart.Enabled := True;
+  btnQuickPath.Enabled := True;
+  edtQuickPath.Enabled := True;
+
+  // Автоудаление касается только файлов, созданных текущим запуском.
+  AutoDeleteActive := FHtAutoDeleteRun and (Length(Res.Files) > 0);
+  Deleted := 0;
+  DelErr := '';
+  FilesNote := '';
+  if AutoDeleteActive then
+  begin
+    H2TestDeleteFiles(Res.Files, Deleted, DelErr);
+    if DelErr = '' then
+      FilesNote := Format(Localize('Файлы удалены автоматически: %d.',
+        'Files deleted automatically: %d.'), [Deleted])
+    else
+      FilesNote := Localize('Не удалось удалить файлы автоматически: ',
+        'Failed to delete files automatically: ') + DelErr;
+  end;
 
   for I := 0 to High(Res.Files) do
-    AddHtTrackedFile(Res.Files[I]);
+    if FileExists(Res.Files[I]) then
+      AddHtTrackedFile(Res.Files[I]);
   UpdateHtDeleteButton;
   UpdateHtFreeSpace;
+  UpdateHtSpeedStatsLabel;
   pbHtGraph.Invalidate;
+  if FHtFullGraph <> nil then
+    FHtFullGraph.Invalidate;
 
   if Res.Cancelled then
   begin
     lblHtStatus.Caption := Localize('Отменено', 'Cancelled');
-    mmHtRes.Text := Format(Localize(
-      'Тест отменён. Создано файлов: %d; они оставлены — удалить кнопкой «Удалить тестовые файлы».',
-      'Test cancelled. Files created: %d; they are kept — delete them with "Delete test files".'),
-      [Length(Res.Files)]);
+    if AutoDeleteActive then
+      mmHtRes.Text := Format(Localize('Тест отменён. Создано файлов: %d. %s',
+        'Test cancelled. Files created: %d. %s'), [Length(Res.Files), FilesNote])
+    else
+      mmHtRes.Text := Format(Localize(
+        'Тест отменён. Создано файлов: %d; они оставлены — удалить кнопкой «Удалить тестовые файлы».',
+        'Test cancelled. Files created: %d; they are kept — delete them with "Delete test files".'),
+        [Length(Res.Files)]);
     sbStatus.SimpleText := Localize('Линейный тест отменён', 'Linear test cancelled');
     Exit;
   end;
@@ -4299,12 +5573,22 @@ begin
   begin
     lblHtStatus.Caption := Localize('Ошибка', 'Error');
     if Res.ErrorCount > 0 then
-      mmHtRes.Text := Format(Localize('Ошибок данных: %d. Первая: %s. Файлы оставлены.',
-        'Data errors: %d. First: %s. Files kept.'),
-        [Res.ErrorCount, Res.FirstError])
+    begin
+      BaseText := Format(Localize('Ошибок данных: %d. Первая: %s.', 'Data errors: %d. First: %s.'),
+        [Res.ErrorCount, Res.FirstError]);
+      if AutoDeleteActive then
+        mmHtRes.Text := BaseText + ' ' + FilesNote
+      else
+        mmHtRes.Text := BaseText + ' ' + Localize('Файлы оставлены.', 'Files kept.');
+    end
     else
-      mmHtRes.Text := Localize('Ошибка: ', 'Error: ') + Res.ErrorMessage +
-        Localize('. Файлы оставлены.', '. Files kept.');
+    begin
+      BaseText := Localize('Ошибка: ', 'Error: ') + Res.ErrorMessage + '.';
+      if AutoDeleteActive then
+        mmHtRes.Text := BaseText + ' ' + FilesNote
+      else
+        mmHtRes.Text := BaseText + ' ' + Localize('Файлы оставлены.', 'Files kept.');
+    end;
     sbStatus.SimpleText := Localize('Линейный тест: ошибка', 'Linear test: error');
     Exit;
   end;
@@ -4313,10 +5597,28 @@ begin
   lblHtStatus.Caption := Format(Localize('Запись %.1f · Чтение %.1f МБ/с',
     'Write %.1f · Read %.1f MB/s'),
     [Res.WriteSpeedMBps, Res.ReadSpeedMBps]);
-  mmHtRes.Text := Format(Localize(
-    'OK: проверено %s; запись %.1f МБ/с, чтение %.1f МБ/с; файлов: %d. Файлы оставлены — удалить кнопкой.',
-    'OK: verified %s; write %.1f MB/s, read %.1f MB/s; files: %d. Files kept — delete with the button.'),
-    [FormatBytes(Int64(Res.VerifiedBytes)), Res.WriteSpeedMBps, Res.ReadSpeedMBps, Length(Res.Files)]);
+  HaveW := CalcHtSpeedStats(htpWrite, TmpAvg, MinW, MaxW);
+  HaveR := CalcHtSpeedStats(htpVerify, TmpAvg, MinR, MaxR);
+  if not HaveW then
+  begin
+    MinW := Res.WriteSpeedMBps;
+    MaxW := Res.WriteSpeedMBps;
+  end;
+  if not HaveR then
+  begin
+    MinR := Res.ReadSpeedMBps;
+    MaxR := Res.ReadSpeedMBps;
+  end;
+  BaseText := Format(Localize(
+    'OK: проверено %s; запись %.1f МБ/с (мин %.1f, макс %.1f), чтение %.1f МБ/с (мин %.1f, макс %.1f); файлов: %d.',
+    'OK: verified %s; write %.1f MB/s (min %.1f, max %.1f), read %.1f MB/s (min %.1f, max %.1f); files: %d.'),
+    [FormatBytes(Int64(Res.VerifiedBytes)), Res.WriteSpeedMBps, MinW, MaxW,
+     Res.ReadSpeedMBps, MinR, MaxR, Length(Res.Files)]);
+  if AutoDeleteActive then
+    mmHtRes.Text := BaseText + ' ' + FilesNote
+  else
+    mmHtRes.Text := BaseText + ' ' +
+      Localize('Файлы оставлены — удалить кнопкой.', 'Files kept — delete with the button.');
   sbStatus.SimpleText := Localize('Линейный тест завершён успешно', 'Linear test completed successfully');
 end;
 
@@ -4327,11 +5629,12 @@ var
   PlotL, PlotR, PlotT, PlotB, PlotW, PlotH: Integer;
   I, X, Y: Integer;
   BadgeX, BadgeY, BadgeW, BadgeH: Integer;
-  MaxSpeed, Val, ViewL, ViewR, ViewSpan, Frac: Double;
+  MaxSpeed, Val, ViewL, ViewR, ViewSpan, Frac, PrecValue: Double;
   WriteColor, ReadColor, GridColor, AxisColor: TColor;
   Txt: string;
   R: TRect;
   HasVisibleSample: Boolean;
+  WriteSeries, ReadSeries: TArray<TH2TestSample>;
 
   function SpeedToY(ASpeed: Double): Integer;
   begin
@@ -4344,7 +5647,7 @@ var
     Result := PlotB - Round(ASpeed / MaxSpeed * PlotH);
   end;
 
-  procedure DrawSeries(APhase: TH2TestPhase; AColor: TColor);
+  procedure DrawSeries(const ASeries: TArray<TH2TestSample>; AColor: TColor);
   var
     K, PX1, PY1, PX2, PY2: Integer;
     HasPoint: Boolean;
@@ -4353,15 +5656,13 @@ var
     C.Pen.Width := Max(1, Round(1.5 * AScale));
     C.Pen.Style := psSolid;
     HasPoint := False;
-    for K := 0 to High(FHtSamples) do
+    for K := 0 to High(ASeries) do
     begin
-      if FHtSamples[K].Phase <> APhase then
+      if (ASeries[K].Fraction < ViewL) or (ASeries[K].Fraction > ViewR) then
         Continue;
-      if (FHtSamples[K].Fraction < ViewL) or (FHtSamples[K].Fraction > ViewR) then
-        Continue;
-      PX2 := PlotL + Round((Max(ViewL, Min(ViewR, FHtSamples[K].Fraction)) - ViewL) /
+      PX2 := PlotL + Round((Max(ViewL, Min(ViewR, ASeries[K].Fraction)) - ViewL) /
         ViewSpan * PlotW);
-      PY2 := SpeedToY(FHtSamples[K].SpeedMBps);
+      PY2 := SpeedToY(ASeries[K].SpeedMBps);
       if not HasPoint then
       begin
         PX1 := PX2;
@@ -4432,14 +5733,32 @@ begin
   GridColor := FPal.SegBg;
   AxisColor := FPal.SectionTitle;
 
+  // Пересчёт подробных замеров под выбранную точность графика.
+  if FHtPrecMode = hpmTime then
+    PrecValue := HT_TIME_PREC_S[EnsureRange(FHtPrecTimeIdx, 0, High(HT_TIME_PREC_S))]
+  else
+    PrecValue := HT_SIZE_PREC_MB[EnsureRange(FHtPrecSizeIdx, 0, High(HT_SIZE_PREC_MB))] *
+      1024 * 1024;
+  WriteSeries := BuildHtGraphSeries(FHtSamples, htpWrite, FHtPrecMode, PrecValue,
+    FHtTotalBytes, ViewL, ViewR, Max(PlotW * 2, 2000));
+  ReadSeries := BuildHtGraphSeries(FHtSamples, htpVerify, FHtPrecMode, PrecValue,
+    FHtTotalBytes, ViewL, ViewR, Max(PlotW * 2, 2000));
+
   MaxSpeed := 0;
   HasVisibleSample := False;
-  for I := 0 to High(FHtSamples) do
-    if (FHtSamples[I].Fraction >= ViewL) and (FHtSamples[I].Fraction <= ViewR) then
+  for I := 0 to High(WriteSeries) do
+    if (WriteSeries[I].Fraction >= ViewL) and (WriteSeries[I].Fraction <= ViewR) then
     begin
       HasVisibleSample := True;
-      if FHtSamples[I].SpeedMBps > MaxSpeed then
-        MaxSpeed := FHtSamples[I].SpeedMBps;
+      if WriteSeries[I].SpeedMBps > MaxSpeed then
+        MaxSpeed := WriteSeries[I].SpeedMBps;
+    end;
+  for I := 0 to High(ReadSeries) do
+    if (ReadSeries[I].Fraction >= ViewL) and (ReadSeries[I].Fraction <= ViewR) then
+    begin
+      HasVisibleSample := True;
+      if ReadSeries[I].SpeedMBps > MaxSpeed then
+        MaxSpeed := ReadSeries[I].SpeedMBps;
     end;
   if MaxSpeed < 1 then
     MaxSpeed := 1;
@@ -4518,8 +5837,8 @@ begin
   end
   else
   begin
-    DrawSeries(htpWrite, WriteColor);
-    DrawSeries(htpVerify, ReadColor);
+    DrawSeries(WriteSeries, WriteColor);
+    DrawSeries(ReadSeries, ReadColor);
   end;
 
   // Легенда.
@@ -4573,14 +5892,12 @@ end;
 
 procedure TMainForm.HtGraphClick(Sender: TObject);
 begin
-  if not FHtRunning then
-    ShowHtFullGraph;
+  ShowHtFullGraph;
 end;
 
 procedure TMainForm.HtGraphMenuOpenClick(Sender: TObject);
 begin
-  if not FHtRunning then
-    ShowHtFullGraph;
+  ShowHtFullGraph;
 end;
 
 procedure TMainForm.HtGraphMenuSaveClick(Sender: TObject);
@@ -4675,16 +5992,24 @@ begin
     FHtFullGraph.Cursor := crDefault;
 end;
 
-procedure TMainForm.HtFullGraphMouseWheel(Sender: TObject; Shift: TShiftState;
-  WheelDelta: Integer; MousePos: TPoint; var Handled: Boolean);
+function TMainForm.HtFullGraphZoomAt(AWheelDelta: Integer;
+  const AScreenPos: TPoint): Boolean;
 var
   PB: THtGraphView;
+  Pt: TPoint;
   Scale, Span, CursorFrac: Double;
   PlotL, PlotR, X: Integer;
 begin
-  if WheelDelta = 0 then
+  Result := False;
+  if (AWheelDelta = 0) or (FHtFullGraph = nil) then
     Exit;
-  PB := Sender as THtGraphView;
+  PB := FHtFullGraph;
+  // OnMouseWheel передаёт экранные координаты — переводим в клиентские,
+  // иначе масштаб всегда привязывался бы к правому краю графика.
+  Pt := PB.ScreenToClient(AScreenPos);
+  if (Pt.X < 0) or (Pt.Y < 0) or (Pt.X >= PB.ClientWidth) or
+     (Pt.Y >= PB.ClientHeight) then
+    Exit;
   Scale := Min(PB.ClientWidth / 960.0, PB.ClientHeight / 540.0);
   if Scale < FScale then
     Scale := FScale;
@@ -4692,7 +6017,7 @@ begin
     Scale := 1;
   PlotL := Round(56 * Scale);
   PlotR := PB.ClientWidth - Round(14 * Scale);
-  X := MousePos.X;
+  X := Pt.X;
   if X < PlotL then
     X := PlotL;
   if X > PlotR then
@@ -4706,8 +6031,17 @@ begin
   end;
   CursorFrac := FHtZoomL + Max(0.0, Min(1.0, (X - PlotL) / Max(1, PlotR - PlotL))) * Span;
   HtFullGraphZoom((CursorFrac - FHtZoomL) / Span,
-    IfThen(WheelDelta > 0, 0.8, 1.25));
-  Handled := True;
+    IfThen(AWheelDelta > 0, 0.8, 1.25));
+  Result := True;
+end;
+
+procedure TMainForm.HtFullGraphMouseWheel(Sender: TObject; Shift: TShiftState;
+  WheelDelta: Integer; MousePos: TPoint; var Handled: Boolean);
+begin
+  // Обработчик висит и на самом графике, и на форме: на Windows 7 колесо
+  // приходит окну в фокусе (например, кнопке), а не окну под курсором.
+  if HtFullGraphZoomAt(WheelDelta, MousePos) then
+    Handled := True;
 end;
 
 procedure TMainForm.HtFullGraphMouseDown(Sender: TObject; Button: TMouseButton;
@@ -4717,6 +6051,10 @@ var
 begin
   if Button <> mbLeft then
     Exit;
+  // Клик по графику сразу забирает фокус — колесо и клавиатура работают
+  // даже на Windows 7, где WM_MOUSEWHEEL идёт в окно с фокусом.
+  if Sender is TWinControl then
+    TWinControl(Sender).SetFocus;
   Span := FHtZoomR - FHtZoomL;
   if Span >= 0.999 then
     Exit; // сдвигать имеет смысл только увеличенный график
@@ -4815,15 +6153,76 @@ begin
     FHtFullForm.Close;
 end;
 
+procedure TMainForm.HtFullFormResize(Sender: TObject);
+var
+  PanelW, Margin, Gap, ButtonsW, NaturalW, LabelW: Integer;
+begin
+  if (FHtFullTop = nil) or (FHtFullTitle = nil) or (FHtFullHint = nil) or
+     (FHtFullStats = nil) or (FHtFullSave = nil) or (FHtFullClose = nil) then
+    Exit;
+  PanelW := FHtFullTop.ClientWidth;
+  if PanelW <= 0 then
+    Exit;
+
+  Margin := PX(20);
+  Gap := PX(14);
+  // Сначала правая группа кнопок: она всегда прижата к правому краю.
+  FHtFullClose.Left := PanelW - FHtFullClose.Width - Margin;
+  FHtFullSave.Left := FHtFullClose.Left - FHtFullSave.Width - PX(10);
+  ButtonsW := FHtFullClose.Width + PX(10) + FHtFullSave.Width;
+  NaturalW := Max(FHtFullTitle.Canvas.TextWidth(FHtFullTitle.Caption),
+    FHtFullHint.Canvas.TextWidth(FHtFullHint.Caption)) + PX(2);
+
+  // Если заголовок и подсказка не помещаются слева от кнопок, переносим
+  // кнопки на отдельную строку под ними — элементы не перекрывают друг друга.
+  if PanelW >= Margin + NaturalW + Gap + ButtonsW + Margin then
+  begin
+    FHtFullTop.Height := PX(90);
+    FHtFullTitle.Top := PX(12);
+    FHtFullHint.Top := PX(42);
+    FHtFullStats.Top := PX(64);
+    FHtFullClose.Top := PX(18);
+    FHtFullSave.Top := PX(18);
+    LabelW := FHtFullSave.Left - Gap - Margin;
+    if LabelW < PX(40) then
+      LabelW := PX(40);
+    FHtFullTitle.Width := LabelW;
+    FHtFullHint.Width := LabelW;
+  end
+  else
+  begin
+    FHtFullTop.Height := PX(134);
+    FHtFullTitle.Top := PX(10);
+    FHtFullHint.Top := PX(36);
+    FHtFullStats.Top := PX(106);
+    FHtFullClose.Top := PX(68);
+    FHtFullSave.Top := PX(68);
+    LabelW := PanelW - Margin * 2;
+    if LabelW < PX(40) then
+      LabelW := PX(40);
+    FHtFullTitle.Width := LabelW;
+    FHtFullHint.Width := LabelW;
+  end;
+  FHtFullTitle.Left := Margin;
+  FHtFullHint.Left := Margin;
+  FHtFullStats.Left := Margin;
+  FHtFullStats.Width := PanelW - Margin * 2;
+  FHtFullTitle.Visible := True;
+  FHtFullHint.Visible := True;
+  FHtFullStats.Visible := True;
+  if FHtFullForm <> nil then
+    FHtFullForm.Realign;
+  FHtFullTop.Invalidate;
+end;
+
 procedure TMainForm.ShowHtFullGraph;
 var
   F: TForm;
-  TopPnl: TPanel;
-  Title, HintLbl: TLabel;
-  BtnSave, BtnClose: TButton;
   PB: THtGraphView;
 begin
-  if FHtRunning then
+  // График можно открыть и во время теста: он обновляется по мере поступления
+  // новых замеров, пока открыто модальное окно.
+  if FHtFullForm <> nil then
     Exit;
   F := TForm.Create(Self);
   FHtFullForm := F;
@@ -4839,6 +6238,8 @@ begin
       'График проверки объёма — колесо: масштаб, перетаскивание: сдвиг, 2× клик: сброс',
       'Volume check chart — wheel: zoom, drag: pan, double-click: reset');
     F.OnKeyDown := HtFullFormKeyDown;
+    F.OnResize := HtFullFormResize;
+    F.OnMouseWheel := HtFullGraphMouseWheel;
     F.Constraints.MinWidth := PX(640);
     F.Constraints.MinHeight := PX(420);
     F.Width := PX(1200);
@@ -4849,53 +6250,77 @@ begin
     FHtZoomR := 1;
     FHtPanning := False;
 
-    TopPnl := TPanel.Create(F);
-    TopPnl.Parent := F;
-    TopPnl.Align := alTop;
-    TopPnl.Height := PX(72);
-    TopPnl.BevelOuter := bvNone;
-    TopPnl.StyleElements := [];
-    TopPnl.Color := FPal.TopBg;
+    FHtFullTop := TPanel.Create(F);
+    FHtFullTop.Parent := F;
+    FHtFullTop.Align := alTop;
+    FHtFullTop.Height := PX(72);
+    FHtFullTop.BevelOuter := bvNone;
+    FHtFullTop.StyleElements := [];
+    FHtFullTop.Color := FPal.TopBg;
 
-    Title := TLabel.Create(F);
-    Title.Parent := TopPnl;
-    Title.Transparent := True;
-    Title.StyleElements := [];
-    Title.Font.Name := 'Segoe UI';
-    Title.Font.Size := Max(11, Round(12 * FScale));
-    Title.Font.Style := [fsBold];
-    Title.Font.Color := FPal.Text;
-    Title.Caption := Localize('График скорости: линейная запись и проверка объёма',
+    FHtFullTitle := TLabel.Create(F);
+    FHtFullTitle.Parent := FHtFullTop;
+    FHtFullTitle.Transparent := True;
+    FHtFullTitle.StyleElements := [];
+    FHtFullTitle.AutoSize := False;
+    FHtFullTitle.WordWrap := False;
+    FHtFullTitle.EllipsisPosition := epEndEllipsis;
+    FHtFullTitle.Layout := tlCenter;
+    FHtFullTitle.Font.Name := 'Segoe UI';
+    FHtFullTitle.Font.Size := Max(11, Round(12 * FScale));
+    FHtFullTitle.Font.Style := [fsBold];
+    FHtFullTitle.Font.Color := FPal.Text;
+    FHtFullTitle.Caption := Localize('График скорости: линейная запись и проверка объёма',
       'Speed chart: sequential write and volume verification');
-    Title.Left := PX(20);
-    Title.Top := PX(12);
+    FHtFullTitle.Height := PX(24);
+    FHtFullTitle.Left := PX(20);
+    FHtFullTitle.Top := PX(12);
 
-    HintLbl := TLabel.Create(F);
-    HintLbl.Parent := TopPnl;
-    HintLbl.Transparent := True;
-    HintLbl.StyleElements := [];
-    HintLbl.Font.Name := 'Segoe UI';
-    HintLbl.Font.Size := Max(9, Round(9 * FScale));
-    HintLbl.Font.Color := FPal.Hint;
-    HintLbl.Caption := Localize(
+    FHtFullHint := TLabel.Create(F);
+    FHtFullHint.Parent := FHtFullTop;
+    FHtFullHint.Transparent := True;
+    FHtFullHint.StyleElements := [];
+    FHtFullHint.AutoSize := False;
+    FHtFullHint.WordWrap := False;
+    FHtFullHint.EllipsisPosition := epEndEllipsis;
+    FHtFullHint.Layout := tlCenter;
+    FHtFullHint.Font.Name := 'Segoe UI';
+    FHtFullHint.Font.Size := Max(9, Round(9 * FScale));
+    FHtFullHint.Font.Color := FPal.Hint;
+    FHtFullHint.Caption := Localize(
       'Колесо мыши — масштаб · зажмите левую кнопку и тяните — сдвиг · 2× клик — сброс',
       'Mouse wheel — zoom · hold left button and drag — pan · double-click — reset');
-    HintLbl.Left := PX(20);
-    HintLbl.Top := PX(42);
+    FHtFullHint.Height := PX(20);
+    FHtFullHint.Left := PX(20);
+    FHtFullHint.Top := PX(42);
 
-    BtnClose := NewButton(TopPnl, Localize('Закрыть (Esc)', 'Close (Esc)'), 0, PX(18), PX(160), PX(34),
-      btnHtFullCloseClick);
-    BtnClose.Font.Name := 'Segoe UI';
-    BtnClose.Font.Size := Max(10, Round(10 * FScale));
-    BtnClose.Anchors := [akTop, akRight];
-    BtnClose.Left := F.ClientWidth - BtnClose.Width - PX(20);
+    FHtFullStats := TLabel.Create(F);
+    FHtFullStats.Parent := FHtFullTop;
+    FHtFullStats.Transparent := True;
+    FHtFullStats.StyleElements := [];
+    FHtFullStats.AutoSize := False;
+    FHtFullStats.WordWrap := False;
+    FHtFullStats.EllipsisPosition := epEndEllipsis;
+    FHtFullStats.Layout := tlCenter;
+    FHtFullStats.Font.Name := 'Segoe UI';
+    FHtFullStats.Font.Size := Max(9, Round(9 * FScale));
+    FHtFullStats.Font.Color := FPal.Text;
+    FHtFullStats.Caption := '';
+    FHtFullStats.Height := PX(20);
+    FHtFullStats.Left := PX(20);
+    FHtFullStats.Top := PX(64);
 
-    BtnSave := NewButton(TopPnl, Localize('Сохранить PNG…', 'Save PNG…'), 0, PX(18), PX(190), PX(34),
-      btnHtFullSaveClick);
-    BtnSave.Font.Name := 'Segoe UI';
-    BtnSave.Font.Size := Max(10, Round(10 * FScale));
-    BtnSave.Anchors := [akTop, akRight];
-    BtnSave.Left := BtnClose.Left - BtnSave.Width - PX(10);
+    FHtFullClose := NewButton(FHtFullTop, Localize('Закрыть (Esc)', 'Close (Esc)'),
+      0, PX(18), PX(160), PX(34), btnHtFullCloseClick);
+    FHtFullClose.Font.Name := 'Segoe UI';
+    FHtFullClose.Font.Size := Max(10, Round(10 * FScale));
+    FHtFullClose.Anchors := [];
+
+    FHtFullSave := NewButton(FHtFullTop, Localize('Сохранить PNG…', 'Save PNG…'),
+      0, PX(18), PX(190), PX(34), btnHtFullSaveClick);
+    FHtFullSave.Font.Name := 'Segoe UI';
+    FHtFullSave.Font.Size := Max(10, Round(10 * FScale));
+    FHtFullSave.Anchors := [];
 
     PB := THtGraphView.Create(F);
     PB.Parent := F;
@@ -4908,15 +6333,25 @@ begin
     PB.OnMouseMove := HtFullGraphMouseMove;
     PB.OnMouseUp := HtFullGraphMouseUp;
     PB.OnDblClick := HtFullGraphDblClick;
+    PB.TabStop := True;
     TControlAccess(PB).OnMouseWheel := HtFullGraphMouseWheel;
     FHtFullGraph := PB;
+    UpdateHtSpeedStatsLabel;
+    HtFullFormResize(F);
     UpdateHtGraphCursor;
 
+    F.ActiveControl := PB;
     F.ShowModal;
   finally
     FHtPanning := False;
     Screen.Cursor := crDefault;
     FHtFullGraph := nil;
+    FHtFullTop := nil;
+    FHtFullTitle := nil;
+    FHtFullHint := nil;
+    FHtFullStats := nil;
+    FHtFullSave := nil;
+    FHtFullClose := nil;
     FHtFullForm := nil;
     F.Free;
   end;
@@ -4995,7 +6430,7 @@ var
   LimitInt: Integer;
   Cfg: TH2TestConfig;
 begin
-  if FHtRunning then
+  if FHtRunning or FQuickRunning then
     Exit;
   Folder := Trim(edtHtPath.Text);
   if Folder = '' then
@@ -5024,6 +6459,7 @@ begin
     Exit;
   end;
 
+  FHtAutoDeleteRun := chkHtAutoDelete.Checked;
   Msg := Localize('Будет последовательно записано и проверено ',
     'The following will be sequentially written and verified: ') +
     FormatBytes(Int64(PlanBytes)) + Localize(' в папке:', ' in folder:') + sLineBreak +
@@ -5033,9 +6469,18 @@ begin
     Localize(' и заполняет свободное место.', ' and fills the free space.') + sLineBreak +
     Localize('Таблица разделов и отступ перед разделом не затрагиваются.',
       'The partition table and space before the partition are not touched.') + sLineBreak +
-    Localize('После проверки файлы останутся; удалить их можно кнопкой «Удалить тестовые файлы».',
-      'The files remain after verification; delete them with "Delete test files".') +
-    sLineBreak + sLineBreak + Localize('Продолжить?', 'Continue?');
+    Localize('Антивирусы, Защитник Windows, индексация и другие фоновые программы могут влиять на скорость и график теста.',
+      'Antivirus, Windows Defender, indexing and other background programs can affect the test speed and chart.') +
+    sLineBreak;
+  if FHtAutoDeleteRun then
+    Msg := Msg + Localize(
+      'После проверки тестовые файлы будут удалены автоматически.',
+      'Test files will be deleted automatically after verification.')
+  else
+    Msg := Msg + Localize(
+      'После проверки файлы останутся; удалить их можно кнопкой «Удалить тестовые файлы».',
+      'The files remain after verification; delete them with "Delete test files".');
+  Msg := Msg + sLineBreak + sLineBreak + Localize('Продолжить?', 'Continue?');
   if MessageBox(Handle, PChar(Msg),
     PChar(Localize('Линейная запись и проверка', 'Sequential write and verification')),
     MB_YESNO or MB_ICONWARNING or MB_DEFBUTTON2) <> IDYES then
@@ -5049,6 +6494,8 @@ begin
   FHtCancel := False;
   FHtRunning := True;
   SetLength(FHtSamples, 0);
+  FHtTotalBytes := PlanBytes;
+  UpdateHtSpeedStatsLabel;
   FHtZoomL := 0;
   FHtZoomR := 1;
   pbHt.Position := 0;
@@ -5061,9 +6508,13 @@ begin
   btnHtPath.Enabled := False;
   edtHtPath.Enabled := False;
   edtHtLimit.Enabled := False;
+  chkHtAutoDelete.Enabled := False;
   btnRefresh.Enabled := False;
   btnFullScan.Enabled := False;
   lbDrives.Enabled := False;
+  btnQuickStart.Enabled := False;
+  btnQuickPath.Enabled := False;
+  edtQuickPath.Enabled := False;
   pbHtGraph.Invalidate;
 
   FHtWorker := TH2TestWorker.Create(Cfg);

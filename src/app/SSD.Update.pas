@@ -11,7 +11,7 @@ uses
   System.Net.URLClient, Winapi.Windows, Winapi.ShellAPI, SSD.I18n;
 
 const
-  APP_VERSION = '1.2.0';
+  APP_VERSION = '1.2.1';
   GITHUB_OWNER = 'skatenok';
   GITHUB_REPO = 'SSDChecker';
   GITHUB_USER_URL = 'https://github.com/skatenok';

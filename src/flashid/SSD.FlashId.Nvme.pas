@@ -19,6 +19,8 @@ type
 
 function NvmeFamilyDisplay(const AFamily: string): string;
 function DetectNvmeFamily(const AInfo: TNvmeIdentifyInfo): string;
+function DetectUnsupportedNvmeController(const AInfo: TNvmeIdentifyInfo;
+  out AName, AMessage: string): Boolean;
 function ReadNvmeFlashId(Dev: TStorageDevice; const AInfo: TNvmeIdentifyInfo;
   const AForceFamily: string; out ARes: TNvmeFlashResult): Boolean;
 
@@ -129,6 +131,97 @@ begin
     Result := 'Kioxia'
   else
     Result := '';
+end;
+
+function DetectUnsupportedNvmeController(const AInfo: TNvmeIdentifyInfo;
+  out AName, AMessage: string): Boolean;
+var
+  Model: string;
+begin
+  Result := False;
+  AName := '';
+  AMessage := '';
+  Model := UpperCase(Trim(AInfo.Model));
+
+  // Samsung и WD/SanDisk используют собственные закрытые контроллеры.
+  // Определяем их по VID/SSVID и модели до любых vendor-команд.
+  if (AInfo.VID = $144D) or (AInfo.SSVID = $144D) or
+    (Pos('SAMSUNG', Model) > 0) or Model.StartsWith('MZ') then
+  begin
+    AName := 'Samsung NVMe';
+    AMessage := Localize('Flash ID не поддерживается: проприетарный контроллер Samsung.',
+      'Flash ID is not supported: proprietary Samsung controller.');
+    Exit(True);
+  end;
+
+  if (AInfo.VID = $15B7) or (AInfo.SSVID = $15B7) or
+    (Pos('SANDISK', Model) > 0) or Model.StartsWith('WD ') or
+    Model.StartsWith('WDC') or Model.StartsWith('WDS') or
+    Model.StartsWith('WD_') or Model.StartsWith('WD-') or
+    Model.StartsWith('WESTERN DIGITAL') then
+  begin
+    AName := 'WD/SanDisk NVMe';
+    AMessage := Localize('Flash ID не поддерживается: проприетарный контроллер WD/SanDisk.',
+      'Flash ID is not supported: proprietary WD/SanDisk controller.');
+    Exit(True);
+  end;
+
+  // SK hynix: собственные контроллеры Cepheus/Aries и OEM-серии.
+  if (AInfo.VID = $1C5F) or (AInfo.SSVID = $1C5F) or
+    (Pos('SK HYNIX', Model) > 0) or (Pos('SK_HYNIX', Model) > 0) or
+    (Pos('SKHYNIX', Model) > 0) or Model.StartsWith('SHGP3') or
+    Model.StartsWith('SHPP4') or Model.StartsWith('SHGS3') or
+    Model.StartsWith('SHGT3') or Model.StartsWith('SHBX') or
+    Model.StartsWith('SOLIDIGM SSDPFKK') then
+  begin
+    AName := 'SK hynix NVMe';
+    AMessage := Localize('Flash ID не поддерживается: проприетарный контроллер SK hynix.',
+      'Flash ID is not supported: proprietary SK hynix controller.');
+    Exit(True);
+  end;
+
+  // Intel Optane (3D XPoint, не NAND) и серверные NVMe Intel/Solidigm
+  // с собственными контроллерами. Потребительские 660p/670p/760p на SMI
+  // сюда не попадают.
+  if (Pos('OPTANE', Model) > 0) or Model.StartsWith('INTEL SSDPED') or
+    Model.StartsWith('INTEL SSDPE2') or Model.StartsWith('INTEL SSDPF2') then
+  begin
+    AName := 'Intel Optane NVMe';
+    AMessage := Localize('Flash ID не поддерживается: проприетарный контроллер Intel Optane.',
+      'Flash ID is not supported: proprietary Intel Optane controller.');
+    Exit(True);
+  end;
+
+  // Micron/Crucial P5 и P5 Plus используют собственные контроллеры
+  // DM01B2/DM02A1. P1/P2/P3/P3 Plus на SMI/Phison сюда не попадают.
+  if (Pos('P5PSSD8', Model) > 0) or (Pos('P5SSD8', Model) > 0) then
+  begin
+    AName := 'Micron/Crucial NVMe';
+    AMessage := Localize('Flash ID не поддерживается: проприетарный контроллер Micron/Crucial.',
+      'Flash ID is not supported: proprietary Micron/Crucial controller.');
+    Exit(True);
+  end;
+
+  // OEM-серии Kioxia/Toshiba XG используют собственные контроллеры;
+  // розничные Exceria на Phison/SMI сюда не попадают.
+  if Model.StartsWith('KXG') or Model.StartsWith('TOSHIBA XG') or
+    Model.StartsWith('KIOXIA XG') then
+  begin
+    AName := 'Kioxia/Toshiba NVMe';
+    AMessage := Localize('Flash ID не поддерживается: проприетарный контроллер Kioxia/Toshiba.',
+      'Flash ID is not supported: proprietary Kioxia/Toshiba controller.');
+    Exit(True);
+  end;
+
+  // Apple OEM SSD (Mac) использует собственный закрытый контроллер.
+  if (AInfo.VID = $106B) or (AInfo.SSVID = $106B) or
+    Model.StartsWith('APPLE SSD') then
+  begin
+    AName := 'Apple NVMe';
+    AMessage := Localize('Flash ID не поддерживается: проприетарный контроллер Apple.',
+      'Flash ID is not supported: proprietary Apple controller.');
+    Exit(True);
+  end;
 end;
 
 function DetectNvmeFamily(const AInfo: TNvmeIdentifyInfo): string;
@@ -762,9 +855,19 @@ end;
 function ReadNvmeFlashId(Dev: TStorageDevice; const AInfo: TNvmeIdentifyInfo;
   const AForceFamily: string; out ARes: TNvmeFlashResult): Boolean;
 var
-  Family, Vendor: string;
+  Family, Vendor, ProprietaryName, ProprietaryError: string;
 begin
   ARes := Default(TNvmeFlashResult);
+
+  // Проприетарные Samsung и WD/SanDisk не опрашиваем даже при ручном выборе
+  // семейства: их контроллеры не поддерживают команды сторонних вендоров.
+  if DetectUnsupportedNvmeController(AInfo, ProprietaryName, ProprietaryError) then
+  begin
+    ARes.ControllerName := ProprietaryName;
+    ARes.Error := ProprietaryError;
+    Exit(False);
+  end;
+
   if AForceFamily <> '' then
     Family := LowerCase(AForceFamily)
   else

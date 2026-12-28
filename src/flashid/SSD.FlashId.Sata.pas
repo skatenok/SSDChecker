@@ -66,7 +66,7 @@ begin
   // не относится к неподдерживаемым контроллерам.
   // SanDisk Ultra II (Marvell 88SS9190 / 88SS9189 с фирменной прошивкой SanDisk).
   // Flash ID не доступен через публичный протокол только для чтения.
-  if Pos('SANDISK ULTRA II', M) = 1 then
+  if M.StartsWith('SANDISK ULTRA II') then
   begin
     if ASizeBytes <= Int64(256) * 1024 * 1024 * 1024 then
       AName := 'Marvell 88SS9190 (SanDisk Ultra II, custom firmware)'
@@ -74,7 +74,39 @@ begin
       AName := 'Marvell 88SS9189 (SanDisk Ultra II, custom firmware)';
     AMessage := Localize('Flash ID не поддерживается: проприетарный контроллер Marvell/SanDisk (',
       'Flash ID is not supported: proprietary Marvell/SanDisk controller (') + AName + ').';
-    Result := True;
+    Exit(True);
+  end;
+
+  // Samsung использует собственный контроллер во всех SATA SSD: команды
+  // сторонних производителей заведомо не поддерживаются, поэтому не шлём их.
+  if (Pos('SAMSUNG', M) > 0) or M.StartsWith('MZ') then
+  begin
+    AName := 'Samsung';
+    AMessage := Localize('Flash ID не поддерживается: проприетарный контроллер Samsung.',
+      'Flash ID is not supported: proprietary Samsung controller.');
+    Exit(True);
+  end;
+
+  // Остальные SSD WD/SanDisk также используют закрытые контроллеры
+  // (Marvell/SanDisk или собственные WD); пропускаем их без vendor-команд.
+  if M.StartsWith('SANDISK') or M.StartsWith('SDSSD') or
+    M.StartsWith('WD ') or M.StartsWith('WDC') or M.StartsWith('WDS') or
+    M.StartsWith('WD_') or M.StartsWith('WESTERN DIGITAL') then
+  begin
+    AName := 'WD/SanDisk';
+    AMessage := Localize('Flash ID не поддерживается: проприетарный контроллер WD/SanDisk.',
+      'Flash ID is not supported: proprietary WD/SanDisk controller.');
+    Exit(True);
+  end;
+
+  // SK hynix также использует собственные контроллеры в SATA SSD.
+  if (Pos('SK HYNIX', M) > 0) or (Pos('SK_HYNIX', M) > 0) or
+    (Pos('SKHYNIX', M) > 0) or M.StartsWith('SHGS3') or M.StartsWith('SHSS') then
+  begin
+    AName := 'SK hynix';
+    AMessage := Localize('Flash ID не поддерживается: проприетарный контроллер SK hynix.',
+      'Flash ID is not supported: proprietary SK hynix controller.');
+    Exit(True);
   end;
 end;
 

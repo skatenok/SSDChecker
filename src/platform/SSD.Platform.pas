@@ -1619,10 +1619,10 @@ begin
   if Length(Thresh) = 512 then
   begin
     SaveDiagDump('ata_smart_thresholds.bin', Thresh);
-    Result := ParseAtaSmart(Data, Thresh);
+    Result := ParseAtaSmart(Data, Thresh, FInfo.IsSsd);
   end
   else
-    Result := ParseAtaSmart(Data);
+    Result := ParseAtaSmart(Data, FInfo.IsSsd);
   ApplyAtaSmartQuirks(Result, FInfo.Model);
 end;
 

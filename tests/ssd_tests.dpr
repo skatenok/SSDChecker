@@ -7,6 +7,7 @@
 uses
   System.SysUtils,
   System.IOUtils,
+  System.Math,
   Winapi.Windows,
   SSD.Types,
   SSD.Utils,
@@ -14,9 +15,10 @@ uses
   SSD.Smart,
   SSD.Benchmark,
   SSD.H2Test,
+  SSD.QuickTest,
   SSD.Service,
   SSD.Report,
-  SSD.Crypto.Aes, SSD.PhisonS17, SSD.FlashId.Sata, SSD.Platform, SSD.FlashId, SSD.UsbDb, SSD.I18n;
+  SSD.Crypto.Aes, SSD.PhisonS17, SSD.FlashId.Sata, SSD.FlashId.Nvme, SSD.Platform, SSD.FlashId, SSD.UsbDb, SSD.I18n;
 
 var
   Passed, Failed: Integer;
@@ -142,6 +144,28 @@ begin
   PutThreshold(1, 197, 5);
   Info := ParseAtaSmart(Buf, Thresh);
   Check(Info.Overall = hlWarning, 'pending sectors raw>0 -> warning');
+
+  // SSD: ненулевые raw 5/187/197 при здоровых нормализованных значениях
+  // не должны давать «Внимание» — как в CrystalDiskInfo для SSD.
+  ClearBuffers;
+  PutAttr(0, 5, 95, 95, 24);
+  PutThreshold(0, 5, 10);
+  PutAttr(1, 187, 99, 99, 4976);
+  PutThreshold(1, 187, 0);
+  PutAttr(2, 197, 100, 100, 2);
+  PutThreshold(2, 197, 5);
+  Info := ParseAtaSmart(Buf, Thresh, True);
+  Check((Info.Overall = hlGood) and (Info.Attributes[0].Status = sasOk) and
+    (Info.Attributes[1].Status = sasOk) and (Info.Attributes[2].Status = sasOk),
+    'SSD raw sector counters with healthy normalized values -> good');
+
+  // HDD: 187 сам по себе не даёт «Внимание» без выхода за порог.
+  ClearBuffers;
+  PutAttr(0, 5, 100, 100, 0);
+  PutThreshold(0, 5, 10);
+  PutAttr(1, 187, 100, 100, 12);
+  Info := ParseAtaSmart(Buf, Thresh, False);
+  Check(Info.Overall = hlGood, 'HDD raw 187 alone -> good');
 
   ClearBuffers;
   PutAttr(0, 231, 5, 5, 0);
@@ -386,8 +410,9 @@ var
   Res: TH2TestResult;
   Samples, Deleted, I: Integer;
   Sizes: TArray<UInt64>;
-  Total, Sum: UInt64;
+  Total, Sum, LastDone: UInt64;
   Files: TArray<string>;
+  LastElapsed: Double;
 begin
   WriteLn('H2Test sequential write/verify (1 MB)');
   Res := Default(TH2TestResult);
@@ -436,11 +461,15 @@ begin
     Cfg.LimitMB := 1;
     Cfg.BlockSize := H2TEST_DEFAULT_BLOCK;
     Samples := 0;
+    LastDone := 0;
+    LastElapsed := 0;
     Res := RunH2Test(Cfg,
       procedure(const ASample: TH2TestSample; APhase: TH2TestPhase;
         ADoneBytes, ATotalBytes: UInt64; AElapsedSec: Double)
       begin
         Inc(Samples);
+        LastDone := ASample.DoneBytes;
+        LastElapsed := ASample.ElapsedSec;
       end,
       nil, nil);
     Check(Res.Ok and (not Res.Cancelled), 'write/verify completed: ' + Res.ErrorMessage);
@@ -449,6 +478,8 @@ begin
     Check(Res.VerifiedBytes = Res.TotalBytes, 'all bytes read back');
     Check((Res.ErrorCount = 0) and (Res.FirstError = ''), 'no data mismatches');
     Check(Samples > 0, 'speed samples emitted');
+    Check((LastDone = Res.TotalBytes) and (LastElapsed > 0),
+      'raw sample stores done bytes and elapsed time');
     Files := H2TestFindFiles(Dir);
     Check(Length(Files) = 1, 'created file left for user deletion');
     Check(H2TestDeleteFiles(Files, Deleted, Err) and (Deleted = 1),
@@ -461,6 +492,151 @@ begin
     for I := 0 to High(Res.Files) do
       if FileExists(Res.Files[I]) then
         System.SysUtils.DeleteFile(Res.Files[I]);
+    RemoveDir(Dir);
+  end;
+end;
+
+procedure TestHtGraphResampling;
+var
+  Raw, Res: TArray<TH2TestSample>;
+  Total, MB: UInt64;
+  I: Integer;
+
+  procedure AddRaw(AOffsetMB: UInt64; AElapsedSec: Double);
+  var
+    S: TH2TestSample;
+  begin
+    S := Default(TH2TestSample);
+    S.Phase := htpWrite;
+    S.DoneBytes := AOffsetMB * MB;
+    S.ElapsedSec := AElapsedSec;
+    S.Fraction := S.DoneBytes / Total;
+    SetLength(Raw, Length(Raw) + 1);
+    Raw[High(Raw)] := S;
+  end;
+
+begin
+  WriteLn('H2 graph precision resampling');
+  MB := 1000000;
+  Total := 500 * MB;
+  Raw := nil;
+  // Интервалы: 100 МБ/с, 100 МБ/с, 100 МБ/с, 200 МБ/с.
+  AddRaw(100, 1.0);
+  AddRaw(200, 2.0);
+  AddRaw(300, 3.0);
+  AddRaw(500, 4.0);
+
+  Res := BuildHtGraphSeries(Raw, htpWrite, hpmTime, 2.0, Total, 0, 1, 1000);
+  Check((Length(Res) = 2) and (Abs(Res[0].SpeedMBps - 100) < 0.01) and
+    (Abs(Res[1].SpeedMBps - 150) < 0.01),
+    'time precision 2 s aggregates buckets');
+  Check((Abs(Res[0].Fraction - 0.4) < 0.001) and
+    (Abs(Res[1].Fraction - 1.0) < 0.001),
+    'time buckets keep volume fraction position');
+
+  Res := BuildHtGraphSeries(Raw, htpWrite, hpmBytes, 200 * MB, Total, 0, 1, 1000);
+  Check((Length(Res) = 3) and (Abs(Res[0].SpeedMBps - 100) < 0.01) and
+    (Abs(Res[1].SpeedMBps - (400.0 / 3.0)) < 0.01) and
+    (Abs(Res[2].SpeedMBps - 200) < 0.01),
+    'block-size precision 200 MB aggregates by volume');
+  Check((Abs(Res[0].Fraction - 0.4) < 0.001) and
+    (Abs(Res[1].Fraction - 0.8) < 0.001) and
+    (Abs(Res[2].Fraction - 1.0) < 0.001),
+    'byte buckets have expected volume fractions');
+
+  Res := BuildHtGraphSeries(Raw, htpWrite, hpmTime, 1.0, Total, 0.4, 0.8, 1000);
+  Check(Length(Res) > 0, 'view range returns points');
+  I := 0;
+  while I <= High(Res) do
+  begin
+    Check((Res[I].Fraction >= 0.4 - 1e-9) and (Res[I].Fraction <= 0.8 + 1e-9),
+      'resampled point is clipped to view range');
+    Inc(I);
+  end;
+
+  Res := BuildHtGraphSeries(Raw, htpWrite, hpmBytes, MB, Total, 0, 1, 5);
+  Check((Length(Res) >= 1) and (Length(Res) <= 7),
+    'block-size precision is capped by pixel budget: ' + IntToStr(Length(Res)));
+
+  Res := BuildHtGraphSeries(Raw, htpVerify, hpmTime, 1.0, Total, 0, 1, 1000);
+  Check(Length(Res) = 0, 'other phase returns empty series');
+  Res := BuildHtGraphSeries(nil, htpWrite, hpmTime, 1.0, Total, 0, 1, 1000);
+  Check(Length(Res) = 0, 'empty raw samples return empty series');
+end;
+
+procedure TestQuickCheck;
+var
+  Dir, Err: string;
+  Res: TQuickCheckResult;
+  I, CancelCount: Integer;
+  Off, PrevOff: UInt64;
+  Files: TArray<string>;
+begin
+  WriteLn('Quick check (ValiDrive-like)');
+  Check(QuickCheckPlanBytes(1024 * 1024 * 1024, 0) = UInt64(1008) * 1024 * 1024,
+    'quick plan reserves 16 MB and aligns');
+  Check(QuickCheckPlanBytes(1024 * 1024 * 1024, 128 * 1024 * 1024) = UInt64(128) * 1024 * 1024,
+    'quick plan respects limit');
+
+  PrevOff := 0;
+  for I := 0 to QCHECK_CELL_COUNT - 1 do
+  begin
+    Off := QuickCheckCellOffset(128 * 1024 * 1024, I, QCHECK_CELL_COUNT, QCHECK_BLOCK_SIZE);
+    if I = 0 then
+      Check(Off = 0, 'first sample at offset 0');
+    if I > 0 then
+      if Off <= PrevOff then
+        Check(False, 'sample offsets must increase');
+    if (Off mod QCHECK_MIN_BLOCK_SIZE) <> 0 then
+      Check(False, 'sample offset must be 4K aligned');
+    PrevOff := Off;
+  end;
+  Off := QuickCheckCellOffset(128 * 1024 * 1024, QCHECK_CELL_COUNT - 1,
+    QCHECK_CELL_COUNT, QCHECK_BLOCK_SIZE);
+  Check(Off + QCHECK_BLOCK_SIZE <= UInt64(128) * 1024 * 1024,
+    'last sample stays inside target file');
+
+  Dir := IncludeTrailingPathDelimiter(GetEnvironmentVariable('TEMP')) +
+    'ssdchecker_test_quick_' + IntToStr(GetCurrentProcessId);
+  if DirectoryExists(Dir) then
+  begin
+    Files := QuickCheckFindFiles(Dir);
+    if Length(Files) > 0 then
+      for I := 0 to High(Files) do
+        System.SysUtils.DeleteFile(Files[I]);
+    RemoveDir(Dir);
+  end;
+  ForceDirectories(Dir);
+  try
+    Res := RunQuickCheck(Dir, 128 * 1024 * 1024);
+    Check(Res.Ok and (not Res.Cancelled) and (Res.ErrorMessage = ''),
+      'quick check completed: ' + Res.ErrorMessage);
+    Check((Res.ValidatedCount = QCHECK_CELL_COUNT) and
+      (Res.ReadErrorCount = 0) and (Res.WriteErrorCount = 0) and
+      (Res.NoStorageCount = 0),
+      'all 576 quick-check samples validated');
+    Check((Res.FilesDeleted = Length(Res.Files)) and (Res.DeleteError = '') and
+      (Length(QuickCheckFindFiles(Dir)) = 0),
+      'quick-check files deleted automatically');
+    Check((Res.TargetBytes = UInt64(128) * 1024 * 1024) and
+      (Res.BlockSize = QCHECK_BLOCK_SIZE) and (Length(Res.Cells) = QCHECK_CELL_COUNT),
+      'quick-check result metadata');
+
+    CancelCount := 0;
+    Res := RunQuickCheck(Dir, 128 * 1024 * 1024, nil,
+      function: Boolean
+      begin
+        Inc(CancelCount);
+        Result := CancelCount > 4;
+      end);
+    Check(Res.Cancelled and (Length(QuickCheckFindFiles(Dir)) = 0) and
+      (Res.FilesDeleted = Length(Res.Files)),
+      'cancelled quick check cleans up files');
+  finally
+    Files := QuickCheckFindFiles(Dir);
+    if Length(Files) > 0 then
+      for I := 0 to High(Files) do
+        System.SysUtils.DeleteFile(Files[I]);
     RemoveDir(Dir);
   end;
 end;
@@ -538,6 +714,200 @@ begin
       'unsupported NAND Flash overview: ' + Found);
   finally
     S.Free;
+  end;
+end;
+
+procedure TestProprietaryControllers;
+var
+  Name, Msg: string;
+  Info: TDriveInfo;
+  NvmeId: TNvmeIdentifyInfo;
+  Dev: TStorageDevice;
+  Db: TNandDatabase;
+  Reader: TFlashIdReader;
+  SRes: TFlashIdResult;
+  NRes: TNvmeFlashResult;
+  Sab: Int64;
+  Ok: Boolean;
+begin
+  WriteLn('Proprietary controllers');
+  Sab := Int64(500) * 1024 * 1024 * 1024;
+
+  // SATA: Samsung и WD/SanDisk определяются по модели до vendor-команд.
+  Check(DetectUnsupportedSataController('Samsung SSD 870 EVO 500GB', 'SVT02B6Q', Sab,
+    Name, Msg) and (Name = 'Samsung') and (Pos('проприетарный контроллер Samsung', Msg) > 0),
+    'Samsung SATA detected: ' + Msg);
+  Check(DetectUnsupportedSataController('SAMSUNG MZ7LN512HMJP-000L7', 'EXT03X0Q', Sab,
+    Name, Msg) and (Name = 'Samsung'), 'Samsung OEM SATA detected');
+  Check(DetectUnsupportedSataController('WDC WDS100T2B0A-00SM50', '411020WD', Sab,
+    Name, Msg) and (Name = 'WD/SanDisk') and
+    (Pos('проприетарный контроллер WD/SanDisk', Msg) > 0),
+    'WD SATA detected: ' + Msg);
+  Check(DetectUnsupportedSataController('SanDisk SSD PLUS 480GB', 'UF4500RL', Sab,
+    Name, Msg) and (Name = 'WD/SanDisk'), 'SanDisk SATA detected');
+  Check(not DetectUnsupportedSataController('Crucial MX500 500GB', 'M3CR045',
+    Sab, Name, Msg), 'Crucial MX500 is not classified proprietary');
+  Check(DetectUnsupportedSataController('SK hynix SL308 250GB', '2.00', Sab,
+    Name, Msg) and (Name = 'SK hynix') and
+    (Pos('проприетарный контроллер SK hynix', Msg) > 0),
+    'SK hynix SATA detected: ' + Msg);
+  Check(DetectUnsupportedSataController('SHGS31-500GS', '1.00', Sab,
+    Name, Msg) and (Name = 'SK hynix'), 'SK hynix Gold S31 SATA detected');
+
+  Info := Default(TDriveInfo);
+  Info.Model := 'Samsung SSD 870 EVO 500GB';
+  Info.Firmware := 'SVT02B6Q';
+  Info.Bus := dbSata;
+  Info.IsSsd := True;
+  Info.SizeBytes := Sab;
+  Db := TNandDatabase.Create;
+  Dev := TStorageDevice.Create(Info);
+  Reader := TFlashIdReader.Create(Db);
+  try
+    SRes := Reader.Read(Dev);
+    Check(SRes.Attempted and (not SRes.Supported) and (SRes.ControllerName = 'Samsung') and
+      (Pos('проприетарный контроллер Samsung', SRes.Message) > 0) and
+      (Pos('SMI', SRes.Message) = 0) and (Pos('Phison', SRes.Message) = 0) and
+      (Pos('SandForce', SRes.Message) = 0),
+      'Samsung SATA skips all vendor probes: ' + SRes.Message);
+  finally
+    Reader.Free;
+    Dev.Free;
+    Db.Free;
+  end;
+
+  // NVMe: проверка по VID/SSVID и модели, включая ручной выбор семейства.
+  NvmeId := Default(TNvmeIdentifyInfo);
+  NvmeId.Available := True;
+  NvmeId.VID := $144D;
+  NvmeId.SSVID := $144D;
+  NvmeId.Model := 'Samsung SSD 970 EVO Plus 1TB';
+  Check(DetectUnsupportedNvmeController(NvmeId, Name, Msg) and
+    (Name = 'Samsung NVMe') and (Pos('проприетарный контроллер Samsung', Msg) > 0),
+    'Samsung NVMe detected by VID: ' + Msg);
+
+  Info := Default(TDriveInfo);
+  Info.IsNvme := True;
+  Dev := TStorageDevice.Create(Info);
+  try
+    Ok := ReadNvmeFlashId(Dev, NvmeId, '', NRes);
+    Check((not Ok) and (Pos('проприетарный контроллер Samsung', NRes.Error) > 0) and
+      (Pos('NVMe controller', NRes.Error) = 0),
+      'Samsung NVMe returns concise unsupported error: ' + NRes.Error);
+    Ok := ReadNvmeFlashId(Dev, NvmeId, 'phison', NRes);
+    Check((not Ok) and (Pos('проприетарный контроллер Samsung', NRes.Error) > 0),
+      'Samsung NVMe blocked even with forced family');
+
+    NvmeId := Default(TNvmeIdentifyInfo);
+    NvmeId.Available := True;
+    NvmeId.VID := $15B7;
+    NvmeId.SSVID := $15B7;
+    NvmeId.Model := 'WD_BLACK SN850X 1000GB';
+    Ok := ReadNvmeFlashId(Dev, NvmeId, '', NRes);
+    Check((not Ok) and (Pos('проприетарный контроллер WD/SanDisk', NRes.Error) > 0) and
+      (NRes.ControllerName = 'WD/SanDisk NVMe'),
+      'WD/SanDisk NVMe detected: ' + NRes.Error);
+
+    // Проверка по модели, если VID/SSVID не указаны.
+    NvmeId := Default(TNvmeIdentifyInfo);
+    NvmeId.Available := True;
+    NvmeId.Model := 'Samsung SSD 980 PRO 1TB';
+    Check(DetectUnsupportedNvmeController(NvmeId, Name, Msg),
+      'Samsung NVMe detected by model without VID');
+    NvmeId.Model := 'SanDisk Extreme Pro 1TB';
+    Check(DetectUnsupportedNvmeController(NvmeId, Name, Msg),
+      'SanDisk NVMe detected by model without VID');
+
+    // SK hynix: собственные контроллеры и OEM-серии.
+    NvmeId := Default(TNvmeIdentifyInfo);
+    NvmeId.Available := True;
+    NvmeId.VID := $1C5F;
+    NvmeId.SSVID := $1C5F;
+    NvmeId.Model := 'PC401 NVMe SK hynix 512GB';
+    Ok := ReadNvmeFlashId(Dev, NvmeId, '', NRes);
+    Check((not Ok) and (Pos('проприетарный контроллер SK hynix', NRes.Error) > 0) and
+      (NRes.ControllerName = 'SK hynix NVMe'),
+      'SK hynix NVMe detected by VID: ' + NRes.Error);
+    NvmeId := Default(TNvmeIdentifyInfo);
+    NvmeId.Available := True;
+    NvmeId.Model := 'SHPP41-2000GM';
+    Check(DetectUnsupportedNvmeController(NvmeId, Name, Msg) and
+      (Pos('проприетарный контроллер SK hynix', Msg) > 0),
+      'SK hynix Platinum P41 detected by model');
+    NvmeId.Model := 'SOLIDIGM SSDPFKKW010X7';
+    Check(DetectUnsupportedNvmeController(NvmeId, Name, Msg) and
+      (Pos('проприетарный контроллер SK hynix', Msg) > 0),
+      'Solidigm P44 Pro (SK hynix controller) detected');
+    NvmeId.Model := 'SOLIDIGM SSDPFKNU010TZ';
+    Check(not DetectUnsupportedNvmeController(NvmeId, Name, Msg),
+      'Solidigm P41 Plus (SMI controller) not blocked as proprietary');
+
+    // Intel Optane и серверные Intel/Solidigm NVMe.
+    NvmeId := Default(TNvmeIdentifyInfo);
+    NvmeId.Available := True;
+    NvmeId.VID := $8086;
+    NvmeId.SSVID := $8086;
+    NvmeId.Model := 'INTEL SSDPED1D480GA';
+    Ok := ReadNvmeFlashId(Dev, NvmeId, '', NRes);
+    Check((not Ok) and (Pos('проприетарный контроллер Intel Optane', NRes.Error) > 0) and
+      (NRes.ControllerName = 'Intel Optane NVMe'),
+      'Intel Optane 900P detected: ' + NRes.Error);
+    NvmeId.Model := 'INTEL OPTANE MEMORY';
+    Check(DetectUnsupportedNvmeController(NvmeId, Name, Msg),
+      'Intel Optane Memory detected by name');
+    NvmeId.Model := 'INTEL SSDPEKNW512G8';
+    Check(not DetectUnsupportedNvmeController(NvmeId, Name, Msg),
+      'Intel 660p (SMI controller) not blocked as Optane');
+
+    // Micron/Crucial P5 и P5 Plus; P3 Plus на Phison не блокируется.
+    NvmeId := Default(TNvmeIdentifyInfo);
+    NvmeId.Available := True;
+    NvmeId.VID := $C0A9;
+    NvmeId.SSVID := $C0A9;
+    NvmeId.Model := 'CT1000P5SSD8';
+    Check(DetectUnsupportedNvmeController(NvmeId, Name, Msg) and
+      (Pos('проприетарный контроллер Micron/Crucial', Msg) > 0),
+      'Crucial P5 detected: ' + Msg);
+    NvmeId.Model := 'CT1000P5PSSD8';
+    Ok := ReadNvmeFlashId(Dev, NvmeId, '', NRes);
+    Check((not Ok) and (Pos('проприетарный контроллер Micron/Crucial', NRes.Error) > 0) and
+      (NRes.ControllerName = 'Micron/Crucial NVMe'),
+      'Crucial P5 Plus detected: ' + NRes.Error);
+    NvmeId.Model := 'CT1000P3PSSD8';
+    Check(not DetectUnsupportedNvmeController(NvmeId, Name, Msg),
+      'Crucial P3 Plus (Phison controller) not blocked as Micron proprietary');
+
+    // Kioxia/Toshiba OEM XG и Apple OEM SSD.
+    NvmeId := Default(TNvmeIdentifyInfo);
+    NvmeId.Available := True;
+    NvmeId.VID := $1E0F;
+    NvmeId.SSVID := $1E0F;
+    NvmeId.Model := 'KXG60ZNV1T02 TOSHIBA';
+    Check(DetectUnsupportedNvmeController(NvmeId, Name, Msg) and
+      (Pos('проприетарный контроллер Kioxia/Toshiba', Msg) > 0),
+      'Kioxia XG6 detected: ' + Msg);
+    NvmeId.Model := 'KIOXIA-EXCERIA PLUS G2 SSD';
+    Check(not DetectUnsupportedNvmeController(NvmeId, Name, Msg),
+      'Kioxia Exceria (Phison controller) not blocked as proprietary');
+    NvmeId := Default(TNvmeIdentifyInfo);
+    NvmeId.Available := True;
+    NvmeId.VID := $106B;
+    NvmeId.SSVID := $106B;
+    NvmeId.Model := 'APPLE SSD AP1024N';
+    Check(DetectUnsupportedNvmeController(NvmeId, Name, Msg) and
+      (Pos('проприетарный контроллер Apple', Msg) > 0),
+      'Apple NVMe detected: ' + Msg);
+
+    // Обычный неизвестный вендор не должен считаться проприетарным.
+    NvmeId := Default(TNvmeIdentifyInfo);
+    NvmeId.Available := True;
+    NvmeId.VID := $C0A9;
+    NvmeId.SSVID := $C0A9;
+    NvmeId.Model := 'Test NVMe Controller';
+    Check(not DetectUnsupportedNvmeController(NvmeId, Name, Msg),
+      'unknown NVMe vendor is not misclassified as proprietary');
+  finally
+    Dev.Free;
   end;
 end;
 
@@ -964,8 +1334,11 @@ begin
   TestSmartHelp;
   TestBenchmarkFile;
   TestH2Test;
+  TestHtGraphResampling;
+  TestQuickCheck;
   TestReport;
   TestUnsupportedSata;
+  TestProprietaryControllers;
   TestUsbMessages;
   TestS17Protocol;
   TestDiagLayout;
